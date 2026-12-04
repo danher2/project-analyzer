@@ -16,3 +16,8 @@ Thumbs.db
 # Keep the example projects' sample env files (they hold fake values only)
 !examples/**/.env
 !examples/**/.env.*
+
+# Build-tool caches created when projmap asks Gradle for the classpath
+.gradle/
+build/
+target/

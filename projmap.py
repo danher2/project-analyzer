@@ -27,12 +27,15 @@ import argparse
 import bisect
 import datetime
 import json
+import shutil
+import subprocess
+import tempfile
 import os
 import re
 import sys
 import webbrowser
 
-VERSION = "1.5"
+VERSION = "1.7"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -288,8 +291,1543 @@ def join_path(*parts):
 # Graph model shared by all analyzers
 # --------------------------------------------------------------------------
 
+# ==========================================================================
+# Exact mode: ask each ecosystem's own compiler/parser instead of reading text patterns.
+# The helper programs below are embedded in this file and only READ the project: nothing is
+# built into the project, started, deployed or downloaded.
+# ==========================================================================
+GO_HELPER = r'''// projmap Go helper: reads a Go module with the Go compiler's own parser and type checker
+// (standard library only) and prints exact facts as JSON: every function and, for every call,
+// the exact function it reaches, where it is, and whether it runs in a goroutine, only under a
+// condition, inside a loop or deferred. It only reads files; it never builds or runs the project.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+)
+
+type Func struct {
+	Pkg  string `json:"pkg"`
+	Path string `json:"path"`
+	Recv string `json:"recv"`
+	Name string `json:"name"`
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
+type Call struct {
+	From  string   `json:"from"`
+	To    []string `json:"to"`
+	Kind  string   `json:"kind"` // direct | interface
+	Line  int      `json:"line"`
+	Col   int      `json:"col"`
+	ELine int      `json:"eline"` // where the call finishes: calls complete (and so happen) in this order
+	ECol  int      `json:"ecol"`
+	Par   string   `json:"par,omitempty"`
+	Cond  bool     `json:"cond,omitempty"`
+	Loop  bool     `json:"loop,omitempty"`
+	Defer bool     `json:"defer,omitempty"`
+	Text  string   `json:"text"`
+}
+
+type Out struct {
+	Tool     string          `json:"tool"`
+	Module   string          `json:"module"`
+	Packages int             `json:"packages"`
+	Funcs    map[string]Func `json:"funcs"`
+	Calls    []Call          `json:"calls"`
+	Notes    []string        `json:"notes"`
+	TypeErrs int             `json:"type_errors"`
+	Seconds  float64         `json:"seconds"`
+}
+
+type listPkg struct {
+	ImportPath string
+	Name       string
+	Dir        string
+	GoFiles    []string
+	CgoFiles   []string
+	Export     string
+	Standard   bool
+	Module     *struct {
+		Path string
+		Main bool
+	}
+	Error *struct{ Err string }
+}
+
+var (
+	root    string
+	fset    = token.NewFileSet()
+	out     = Out{Funcs: map[string]Func{}}
+	exports = map[string]string{}
+	srcPkgs = map[string]*listPkg{}
+	checked = map[string]*types.Package{}
+	gcImp   types.ImporterFrom
+)
+
+func note(f string, a ...interface{}) { out.Notes = append(out.Notes, fmt.Sprintf(f, a...)) }
+
+func goList() []*listPkg {
+	cmd := exec.Command("go", "list", "-e", "-json", "-deps", "-export", "./...")
+	cmd.Dir = root
+	// never download anything (modules or a newer Go): use only what is already on this machine
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly")
+	if _, err := os.Stat(filepath.Join(root, "vendor")); err == nil {
+		cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=vendor")
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	data, err := cmd.Output()
+	if err != nil && len(data) == 0 {
+		note("go list failed: %s", firstLine(stderr.String()))
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var res []*listPkg
+	for {
+		var p listPkg
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			break
+		}
+		res = append(res, &p)
+	}
+	return res
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, "\n"); i > 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// importer: export data from `go list -export` first (exact types for every dependency), then
+// the module's own packages from source, then an empty stand-in so checking can carry on.
+type imp struct{}
+
+func (imp) Import(path string) (*types.Package, error) { return imp{}.ImportFrom(path, "", 0) }
+func (imp) ImportFrom(path, dir string, mode types.ImportMode) (*types.Package, error) {
+	if path == "unsafe" {
+		return types.Unsafe, nil
+	}
+	if p, ok := checked[path]; ok {
+		return p, nil
+	}
+	if e, ok := exports[path]; ok && e != "" {
+		p, err := gcImp.ImportFrom(path, dir, mode)
+		if err == nil {
+			checked[path] = p
+			return p, nil
+		}
+	}
+	if lp, ok := srcPkgs[path]; ok {
+		if p := checkPkg(lp, false); p != nil {
+			return p, nil
+		}
+	}
+	name := path[strings.LastIndex(path, "/")+1:]
+	p := types.NewPackage(path, strings.ReplaceAll(name, "-", "_"))
+	p.MarkComplete()
+	checked[path] = p
+	return p, nil
+}
+
+type pkgData struct {
+	lp    *listPkg
+	files []*ast.File
+	info  *types.Info
+	pkg   *types.Package
+}
+
+var done = map[string]*pkgData{}
+var inProgress = map[string]bool{}
+
+func checkPkg(lp *listPkg, record bool) *types.Package {
+	if d, ok := done[lp.ImportPath]; ok {
+		return d.pkg
+	}
+	if inProgress[lp.ImportPath] {
+		return nil
+	}
+	inProgress[lp.ImportPath] = true
+	var files []*ast.File
+	for _, f := range append(append([]string{}, lp.GoFiles...), lp.CgoFiles...) {
+		af, err := parser.ParseFile(fset, filepath.Join(lp.Dir, f), nil, parser.ParseComments)
+		if err == nil {
+			files = append(files, af)
+		}
+	}
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
+	conf := types.Config{Importer: imp{}, Error: func(err error) { out.TypeErrs++ }, FakeImportC: true}
+	pkg, _ := conf.Check(lp.ImportPath, fset, files, info)
+	checked[lp.ImportPath] = pkg
+	done[lp.ImportPath] = &pkgData{lp, files, info, pkg}
+	return pkg
+}
+
+func rel(p string) string {
+	r, err := filepath.Rel(root, p)
+	if err != nil {
+		return p
+	}
+	return filepath.ToSlash(r)
+}
+
+func funcID(fn *types.Func) string {
+	if fn == nil || fn.Pkg() == nil {
+		return ""
+	}
+	recv := ""
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+		recv = typeName(sig.Recv().Type())
+	}
+	return fn.Pkg().Path() + "|" + recv + "|" + fn.Name()
+}
+
+func typeName(t types.Type) string {
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	switch n := t.(type) {
+	case *types.Named:
+		return n.Obj().Name()
+	}
+	return ""
+}
+
+func inModule(path string) bool {
+	_, ok := srcPkgs[path]
+	return ok
+}
+
+// all module types that have every method of the interface: the implementations a call through
+// the interface can reach
+var namedTypes []*types.Named
+
+func implsOf(iface *types.Interface, method string) []string {
+	var res []string
+	for _, n := range namedTypes {
+		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			continue
+		}
+		ok := types.Implements(n, iface) || types.Implements(types.NewPointer(n), iface)
+		if !ok {
+			ok = hasAllMethods(n, iface)
+		}
+		if !ok {
+			continue
+		}
+		obj, _, _ := types.LookupFieldOrMethod(types.NewPointer(n), true, n.Obj().Pkg(), method)
+		if fn, isFn := obj.(*types.Func); isFn {
+			if id := funcID(fn); id != "" {
+				res = append(res, id)
+			}
+		}
+	}
+	sort.Strings(res)
+	return res
+}
+
+func hasAllMethods(n *types.Named, iface *types.Interface) bool {
+	ms := types.NewMethodSet(types.NewPointer(n))
+	for i := 0; i < iface.NumMethods(); i++ {
+		m := iface.Method(i)
+		sel := ms.Lookup(n.Obj().Pkg(), m.Name())
+		if sel == nil {
+			// look by name only (the interface may come from another copy of the package)
+			found := false
+			for j := 0; j < ms.Len(); j++ {
+				if ms.At(j).Obj().Name() == m.Name() {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return iface.NumMethods() > 0
+}
+
+type walker struct {
+	d      *pkgData
+	from   string
+	stack  []ast.Node
+	waits  []token.Pos // positions of .Wait() calls in this function
+	src    []byte
+	parent map[ast.Node]ast.Node
+}
+
+func (w *walker) groupFor(pos token.Pos) string {
+	for _, wp := range w.waits {
+		if wp > pos {
+			return fmt.Sprintf("wait@%d", fset.Position(wp).Line)
+		}
+	}
+	return ""
+}
+
+func run() {
+	start := time.Now()
+	pkgs := goList()
+	for _, p := range pkgs {
+		if p.Export != "" {
+			exports[p.ImportPath] = p.Export
+		}
+		if p.Module != nil && p.Module.Main && !p.Standard && p.Dir != "" {
+			srcPkgs[p.ImportPath] = p
+			out.Module = p.Module.Path
+		}
+	}
+	lookup := func(path string) (io.ReadCloser, error) {
+		if e, ok := exports[path]; ok {
+			return os.Open(e)
+		}
+		return nil, fmt.Errorf("no export data for %s", path)
+	}
+	gcImp = importer.ForCompiler(fset, "gc", lookup).(types.ImporterFrom)
+	if len(srcPkgs) == 0 {
+		// no go.mod or go list unavailable: read every folder as a package, imports stay unknown
+		note("module information not available; reading folders directly")
+		filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				b := info.Name()
+				if b == "vendor" || b == "testdata" || strings.HasPrefix(b, ".") && p != root {
+					return filepath.SkipDir
+				}
+				var gofiles []string
+				ents, _ := os.ReadDir(p)
+				for _, e := range ents {
+					if strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+						gofiles = append(gofiles, e.Name())
+					}
+				}
+				if len(gofiles) > 0 {
+					ip := "local/" + rel(p)
+					srcPkgs[ip] = &listPkg{ImportPath: ip, Dir: p, GoFiles: gofiles}
+				}
+			}
+			return nil
+		})
+	}
+	// the module's own packages are always checked from source (exact positions, every call)
+	for path := range exports {
+		if _, own := srcPkgs[path]; own {
+			delete(exports, path)
+		}
+	}
+	paths := make([]string, 0, len(srcPkgs))
+	for p := range srcPkgs {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		checkPkg(srcPkgs[p], true)
+	}
+	out.Packages = len(paths)
+	for _, p := range paths {
+		d := done[p]
+		if d == nil || d.pkg == nil {
+			continue
+		}
+		sc := d.pkg.Scope()
+		for _, nm := range sc.Names() {
+			if tn, ok := sc.Lookup(nm).(*types.TypeName); ok {
+				if n, ok := tn.Type().(*types.Named); ok {
+					namedTypes = append(namedTypes, n)
+				}
+			}
+		}
+	}
+	for _, p := range paths {
+		d := done[p]
+		if d == nil {
+			continue
+		}
+		for _, f := range d.files {
+			fname := fset.Position(f.Pos()).Filename
+			src, _ := os.ReadFile(fname)
+			for _, decl := range f.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				obj, _ := d.info.Defs[fd.Name].(*types.Func)
+				if obj == nil {
+					continue
+				}
+				id := funcID(obj)
+				recv := ""
+				if fd.Recv != nil && len(fd.Recv.List) > 0 {
+					recv = typeName(d.info.Types[fd.Recv.List[0].Type].Type)
+				}
+				out.Funcs[id] = Func{Pkg: d.pkg.Name(), Path: d.pkg.Path(), Recv: recv, Name: fd.Name.Name,
+					File: rel(fname), Line: fset.Position(fd.Pos()).Line}
+				w := &walker{d: d, from: id, src: src}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if ce, ok := n.(*ast.CallExpr); ok {
+						if se, ok := ce.Fun.(*ast.SelectorExpr); ok && se.Sel.Name == "Wait" {
+							w.waits = append(w.waits, ce.Pos())
+						}
+					}
+					return true
+				})
+				w.walk(fd.Body, ctx{})
+			}
+		}
+	}
+	out.Seconds = time.Since(start).Seconds()
+}
+
+type ctx struct {
+	par   string
+	cond  bool
+	loop  bool
+	defer_ bool
+}
+
+func (w *walker) walk(n ast.Node, c ctx) {
+	if n == nil {
+		return
+	}
+	switch x := n.(type) {
+	case *ast.GoStmt:
+		g := w.groupFor(x.Pos())
+		if g == "" {
+			g = fmt.Sprintf("go@%d", fset.Position(x.Pos()).Line)
+		}
+		c2 := c
+		c2.par = g
+		w.walk(x.Call, c2)
+		return
+	case *ast.DeferStmt:
+		c2 := c
+		c2.defer_ = true
+		w.walk(x.Call, c2)
+		return
+	case *ast.IfStmt:
+		w.walk(x.Init, c)
+		w.walk(x.Cond, c)
+		c2 := c
+		c2.cond = true
+		w.walk(x.Body, c2)
+		w.walk(x.Else, c2)
+		return
+	case *ast.SwitchStmt:
+		w.walk(x.Init, c)
+		w.walk(x.Tag, c)
+		c2 := c
+		c2.cond = true
+		w.walk(x.Body, c2)
+		return
+	case *ast.TypeSwitchStmt:
+		w.walk(x.Init, c)
+		w.walk(x.Assign, c)
+		c2 := c
+		c2.cond = true
+		w.walk(x.Body, c2)
+		return
+	case *ast.SelectStmt:
+		c2 := c
+		c2.cond = true
+		w.walk(x.Body, c2)
+		return
+	case *ast.ForStmt:
+		w.walk(x.Init, c)
+		w.walk(x.Cond, c)
+		c2 := c
+		c2.loop = true
+		w.walk(x.Post, c2)
+		w.walk(x.Body, c2)
+		return
+	case *ast.RangeStmt:
+		w.walk(x.X, c)
+		c2 := c
+		c2.loop = true
+		w.walk(x.Body, c2)
+		return
+	case *ast.CallExpr:
+		// errgroup.Go(func...), or any .Go(func) on a group: the function runs in parallel
+		if se, ok := x.Fun.(*ast.SelectorExpr); ok && se.Sel.Name == "Go" && len(x.Args) == 1 {
+			if _, isLit := x.Args[0].(*ast.FuncLit); isLit {
+				g := w.groupFor(x.Pos())
+				if g == "" {
+					g = fmt.Sprintf("go@%d", fset.Position(x.Pos()).Line)
+				}
+				c2 := c
+				c2.par = g
+				w.walk(x.Fun, c)
+				w.walk(x.Args[0], c2)
+				return
+			}
+		}
+		w.record(x, c)
+		w.walk(x.Fun, c)
+		for _, a := range x.Args {
+			w.walk(a, c)
+		}
+		return
+	}
+	// generic traversal of children
+	ast.Inspect(n, func(ch ast.Node) bool {
+		if ch == n {
+			return true
+		}
+		if ch != nil {
+			w.walk(ch, c)
+		}
+		return false
+	})
+}
+
+func (w *walker) record(ce *ast.CallExpr, c ctx) {
+	info := w.d.info
+	var obj types.Object
+	var isIface bool
+	var recvIface *types.Interface
+	fun := ce.Fun
+	for {
+		if p, ok := fun.(*ast.ParenExpr); ok {
+			fun = p.X
+		} else {
+			break
+		}
+	}
+	switch f := fun.(type) {
+	case *ast.Ident:
+		obj = info.Uses[f]
+	case *ast.SelectorExpr:
+		if sel, ok := info.Selections[f]; ok {
+			obj = sel.Obj()
+			rt := sel.Recv()
+			if p, ok := rt.(*types.Pointer); ok {
+				rt = p.Elem()
+			}
+			if it, ok := rt.Underlying().(*types.Interface); ok {
+				isIface = true
+				recvIface = it
+			}
+		} else {
+			obj = info.Uses[f.Sel]
+		}
+	case *ast.IndexExpr: // generic function call f[T](...)
+		if id, ok := f.X.(*ast.Ident); ok {
+			obj = info.Uses[id]
+		}
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil || !inModule(fn.Pkg().Path()) {
+		return
+	}
+	pos := fset.Position(ce.Pos())
+	text := ""
+	if s, e := fset.Position(ce.Pos()).Offset, fset.Position(ce.End()).Offset; e > s && e <= len(w.src) {
+		text = string(w.src[s:e])
+		if len(text) > 120 {
+			text = text[:120]
+		}
+	}
+	call := Call{From: w.from, Kind: "direct", Line: pos.Line, Col: pos.Column, ELine: fset.Position(ce.End()).Line, ECol: fset.Position(ce.End()).Column, Par: c.par, Cond: c.cond,
+		Loop: c.loop, Defer: c.defer_, Text: text}
+	if isIface {
+		call.Kind = "interface"
+		call.To = implsOf(recvIface, fn.Name())
+		if len(call.To) == 0 {
+			call.To = []string{funcID(fn)}
+		}
+	} else {
+		call.To = []string{funcID(fn)}
+	}
+	out.Calls = append(out.Calls, call)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: go_helper <module dir>")
+		os.Exit(2)
+	}
+	root, _ = filepath.Abs(os.Args[1])
+	out.Tool = "go/types " + runtime.Version()
+	run()
+	enc := json.NewEncoder(os.Stdout)
+	enc.Encode(out)
+}
+'''
+JAVA_HELPER = r'''// projmap Java helper: reads a Spring Boot (or any Java) project with the Java compiler's own
+// parser and type checker (javac, part of every JDK) and prints exact facts as JSON: classes,
+// annotations with their real values (constants resolved), and for every call the exact method
+// it reaches, where it is, and whether it runs in parallel, only under a condition or in a loop.
+// It only reads files: nothing is compiled into the project, started or downloaded.
+// Run: java JavaHelper.java <project dir> [classpath file]
+import com.sun.source.tree.*;
+import com.sun.source.util.*;
+
+import javax.lang.model.element.*;
+import javax.lang.model.type.*;
+import javax.tools.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class JavaHelper {
+    static Path root;
+    static Trees trees;
+    static SourcePositions sp;
+    static Set<String> localTypes = new HashSet<>();
+    static Map<String, List<String>> implsOf = new HashMap<>();
+    static StringBuilder calls = new StringBuilder();
+    static StringBuilder classes = new StringBuilder();
+    static int nCalls = 0, nClasses = 0, nMethods = 0, errors = 0;
+
+    public static void main(String[] args) throws Exception {
+        long t0 = System.currentTimeMillis();
+        root = Paths.get(args[0]).toAbsolutePath().normalize();
+        String cp = "";
+        if (args.length > 1 && !args[1].isEmpty()) cp = new String(Files.readAllBytes(Paths.get(args[1])), StandardCharsets.UTF_8).trim();
+        List<File> files;
+        try (Stream<Path> s = Files.walk(root)) {
+            files = s.filter(p -> p.toString().endsWith(".java"))
+                    .filter(p -> { String r = root.relativize(p).toString().replace('\\', '/');
+                        return !r.contains("/test/") && !r.startsWith("test/") && !r.contains("/node_modules/")
+                                && !r.contains("/.git/") && !r.contains("/.gradle/"); })
+                    .map(Path::toFile).collect(Collectors.toList());
+        }
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        if (jc == null) { System.out.println("{\"error\":\"no java compiler (a JRE, not a JDK)\"}"); return; }
+        DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+        StandardJavaFileManager fm = jc.getStandardFileManager(diags, null, StandardCharsets.UTF_8);
+        List<String> opts = new ArrayList<>(Arrays.asList("-proc:none", "-implicit:none", "-Xlint:none", "-nowarn", "-Xmaxerrs", "100000"));
+        if (!cp.isEmpty()) { opts.add("-cp"); opts.add(cp); }
+        JavacTask task = (JavacTask) jc.getTask(null, fm, diags, opts, null, fm.getJavaFileObjectsFromFiles(files));
+        trees = Trees.instance(task);
+        sp = trees.getSourcePositions();
+        List<CompilationUnitTree> units = new ArrayList<>();
+        for (CompilationUnitTree u : task.parse()) units.add(u);
+        try { task.analyze(); } catch (Throwable e) { /* keep what was attributed */ }
+        for (Diagnostic<?> d : diags.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR) errors++;
+        // pass 1: local types and who implements what
+        for (CompilationUnitTree u : units) {
+            new TreePathScanner<Void, Void>() {
+                @Override public Void visitClass(ClassTree ct, Void v) {
+                    Element e = trees.getElement(getCurrentPath());
+                    if (e instanceof TypeElement) localTypes.add(((TypeElement) e).getQualifiedName().toString());
+                    return super.visitClass(ct, v);
+                }
+            }.scan(u, null);
+        }
+        for (CompilationUnitTree u : units) {
+            new TreePathScanner<Void, Void>() {
+                @Override public Void visitClass(ClassTree ct, Void v) {
+                    Element e = trees.getElement(getCurrentPath());
+                    if (e instanceof TypeElement) {
+                        TypeElement te = (TypeElement) e;
+                        for (String s : allSupers(te, new HashSet<>()))
+                            if (te.getKind() != ElementKind.INTERFACE && !te.getModifiers().contains(Modifier.ABSTRACT))
+                                implsOf.computeIfAbsent(s, k -> new ArrayList<>()).add(te.getQualifiedName().toString());
+                    }
+                    return super.visitClass(ct, v);
+                }
+            }.scan(u, null);
+        }
+        // pass 2: classes, methods and calls
+        for (CompilationUnitTree u : units) scanUnit(u);
+        StringBuilder out = new StringBuilder();
+        out.append("{\"tool\":").append(q("javac " + System.getProperty("java.version")))
+           .append(",\"files\":").append(files.size()).append(",\"classpath\":").append(!cp.isEmpty())
+           .append(",\"errors\":").append(errors).append(",\"seconds\":").append((System.currentTimeMillis() - t0) / 1000.0)
+           .append(",\"classes\":{").append(classes).append("},\"calls\":[").append(calls).append("]}");
+        PrintStream ps = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");
+        ps.println(out);
+    }
+
+    static Set<String> allSupers(TypeElement te, Set<String> seen) {
+        Set<String> res = new LinkedHashSet<>();
+        List<TypeMirror> sups = new ArrayList<>(te.getInterfaces());
+        sups.add(te.getSuperclass());
+        for (TypeMirror tm : sups) {
+            if (!(tm instanceof DeclaredType)) continue;
+            Element se = ((DeclaredType) tm).asElement();
+            if (!(se instanceof TypeElement)) continue;
+            String n = ((TypeElement) se).getQualifiedName().toString();
+            if (!seen.add(n)) continue;
+            res.add(n);
+            res.addAll(allSupers((TypeElement) se, seen));
+        }
+        return res;
+    }
+
+    static String q(String s) {
+        if (s == null) return "null";
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+            else b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
+    static String annsJson(Element e, List<? extends AnnotationTree> treesList, CompilationUnitTree u) {
+        // annotation values: real values from the compiler (constants resolved) when the annotation
+        // type is known, otherwise the source text of each argument
+        StringBuilder b = new StringBuilder("{");
+        boolean first = true;
+        Set<String> done = new HashSet<>();
+        if (e != null) {
+            for (AnnotationMirror am : e.getAnnotationMirrors()) {
+                Element ae = am.getAnnotationType().asElement();
+                String name = ae.getSimpleName().toString();
+                if (am.getAnnotationType().getKind() == TypeKind.ERROR) continue;
+                done.add(name);
+                if (!first) b.append(',');
+                first = false;
+                b.append(q(name)).append(":{");
+                boolean f2 = true;
+                for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> en : am.getElementValues().entrySet()) {
+                    if (!f2) b.append(',');
+                    f2 = false;
+                    b.append(q(en.getKey().getSimpleName().toString())).append(':').append(valJson(en.getValue().getValue()));
+                }
+                b.append('}');
+            }
+        }
+        for (AnnotationTree at : treesList) {
+            String name = at.getAnnotationType().toString();
+            name = name.substring(name.lastIndexOf('.') + 1);
+            if (done.contains(name)) continue;
+            if (!first) b.append(',');
+            first = false;
+            // the annotation type is unknown (library not on the classpath), but its arguments can
+            // still be worked out: literals, and constants defined in the project
+            b.append(q(name)).append(":{\"_src\":").append(q(at.toString()));
+            for (ExpressionTree arg : at.getArguments()) {
+                String an = "value";
+                ExpressionTree ex = arg;
+                if (arg instanceof AssignmentTree) {
+                    an = ((AssignmentTree) arg).getVariable().toString();
+                    ex = ((AssignmentTree) arg).getExpression();
+                }
+                Object val = evalConst(u, ex);
+                if (val != null) b.append(',').append(q(an)).append(':').append(valJson(val));
+            }
+            b.append('}');
+        }
+        return b.append('}').toString();
+    }
+
+    static Object evalConst(CompilationUnitTree u, ExpressionTree ex) {
+        if (ex instanceof ParenthesizedTree) return evalConst(u, ((ParenthesizedTree) ex).getExpression());
+        if (ex instanceof LiteralTree) return ((LiteralTree) ex).getValue();
+        if (ex instanceof NewArrayTree) {
+            List<Object> l = new ArrayList<>();
+            if (((NewArrayTree) ex).getInitializers() != null)
+                for (ExpressionTree e : ((NewArrayTree) ex).getInitializers()) { Object v = evalConst(u, e); if (v != null) l.add(v); }
+            return l;
+        }
+        if (ex instanceof BinaryTree && ex.getKind() == Tree.Kind.PLUS) {
+            Object a = evalConst(u, ((BinaryTree) ex).getLeftOperand()), c = evalConst(u, ((BinaryTree) ex).getRightOperand());
+            return a != null && c != null ? String.valueOf(a) + c : null;
+        }
+        if (ex instanceof IdentifierTree || ex instanceof MemberSelectTree) {
+            try {
+                Element e = trees.getElement(TreePath.getPath(u, ex));
+                if (e instanceof VariableElement) {
+                    Object cv = ((VariableElement) e).getConstantValue();
+                    if (cv != null) return cv;
+                    if (e.getKind() == ElementKind.ENUM_CONSTANT) return e.getSimpleName().toString();
+                }
+            } catch (Throwable t) { /* unknown */ }
+            if (ex instanceof MemberSelectTree) return ((MemberSelectTree) ex).getIdentifier().toString();
+        }
+        return null;
+    }
+
+    static String valJson(Object v) {
+        if (v instanceof List) {
+            StringBuilder b = new StringBuilder("[");
+            boolean f = true;
+            for (Object o : (List<?>) v) {
+                if (!f) b.append(',');
+                f = false;
+                b.append(valJson(o instanceof AnnotationValue ? ((AnnotationValue) o).getValue() : o));
+            }
+            return b.append(']').toString();
+        }
+        if (v instanceof VariableElement) return q(((VariableElement) v).getSimpleName().toString());   // enum constant
+        if (v instanceof TypeMirror) return q(v.toString());
+        if (v instanceof AnnotationMirror) return q(v.toString());
+        return q(String.valueOf(v));
+    }
+
+    static int line(CompilationUnitTree u, Tree t) { return (int) u.getLineMap().getLineNumber(sp.getStartPosition(u, t)); }
+    static int col(CompilationUnitTree u, Tree t) { return (int) u.getLineMap().getColumnNumber(sp.getStartPosition(u, t)); }
+    static int eline(CompilationUnitTree u, Tree t) { return (int) u.getLineMap().getLineNumber(sp.getEndPosition(u, t)); }
+    static int ecol(CompilationUnitTree u, Tree t) { return (int) u.getLineMap().getColumnNumber(sp.getEndPosition(u, t)); }
+
+    static String typeName(TypeMirror tm) {
+        if (tm instanceof DeclaredType) {
+            Element e = ((DeclaredType) tm).asElement();
+            if (e instanceof TypeElement) return ((TypeElement) e).getQualifiedName().toString();
+        }
+        return null;
+    }
+
+    static final Set<String> ASYNC = new HashSet<>(Arrays.asList("supplyAsync", "runAsync", "submit", "execute",
+            "invokeAll", "invokeAny", "schedule", "zip", "merge", "when", "fromCallable"));
+    static final Set<String> WAITS = new HashSet<>(Arrays.asList("allOf", "anyOf", "join", "invokeAll", "block", "awaitTermination"));
+    static final Set<String> STREAM_LOOPS = new HashSet<>(Arrays.asList("forEach", "map", "flatMap", "filter", "peek",
+            "anyMatch", "allMatch", "noneMatch", "forEachOrdered", "mapToInt", "mapToLong", "mapToObj", "reduce", "collect"));
+
+    static void scanUnit(CompilationUnitTree u) {
+        String rel = root.relativize(Paths.get(u.getSourceFile().toUri())).toString().replace('\\', '/');
+        new TreePathScanner<Void, Void>() {
+            Deque<String> cls = new ArrayDeque<>();
+            String method = null;
+            List<long[]> waitPos = new ArrayList<>();
+
+            @Override public Void visitClass(ClassTree ct, Void v) {
+                Element e = trees.getElement(getCurrentPath());
+                if (!(e instanceof TypeElement)) return super.visitClass(ct, v);
+                TypeElement te = (TypeElement) e;
+                String fqn = te.getQualifiedName().toString();
+                if (nClasses++ > 0) classes.append(',');
+                StringBuilder sup = new StringBuilder();
+                for (String s : allSupers(te, new HashSet<>())) { if (sup.length() > 0) sup.append(','); sup.append(q(s)); }
+                StringBuilder fields = new StringBuilder();
+                StringBuilder meths = new StringBuilder();
+                for (Tree m : ct.getMembers()) {
+                    TreePath mp = new TreePath(getCurrentPath(), m);
+                    if (m instanceof VariableTree) {
+                        VariableTree vt = (VariableTree) m;
+                        Element fe = trees.getElement(mp);
+                        String tn = fe != null ? typeName(fe.asType()) : null;
+                        if (fields.length() > 0) fields.append(',');
+                        fields.append(q(vt.getName().toString())).append(":{\"type\":").append(q(tn != null ? tn : vt.getType().toString()))
+                              .append(",\"anns\":").append(annsJson(fe, vt.getModifiers().getAnnotations(), u)).append('}');
+                    } else if (m instanceof MethodTree) {
+                        MethodTree mt = (MethodTree) m;
+                        Element me = trees.getElement(mp);
+                        if (meths.length() > 0) meths.append(',');
+                        nMethods++;
+                        meths.append("{\"name\":").append(q(mt.getName().toString())).append(",\"line\":").append(line(u, mt))
+                             .append(",\"anns\":").append(annsJson(me, mt.getModifiers().getAnnotations(), u)).append('}');
+                    }
+                }
+                classes.append(q(fqn)).append(":{\"name\":").append(q(te.getSimpleName().toString()))
+                       .append(",\"file\":").append(q(rel)).append(",\"line\":").append(line(u, ct))
+                       .append(",\"kind\":").append(q(te.getKind().toString().toLowerCase()))
+                       .append(",\"supers\":[").append(sup).append("],\"anns\":").append(annsJson(te, ct.getModifiers().getAnnotations(), u))
+                       .append(",\"fields\":{").append(fields).append("},\"methods\":[").append(meths).append("]}");
+                cls.push(fqn);
+                Void r = super.visitClass(ct, v);
+                cls.pop();
+                return r;
+            }
+
+            @Override public Void visitMethod(MethodTree mt, Void v) {
+                String prev = method;
+                List<long[]> prevW = waitPos;
+                method = cls.peek() + "#" + mt.getName();
+                waitPos = new ArrayList<>();
+                if (mt.getBody() != null) {
+                    new TreeScanner<Void, Void>() {
+                        @Override public Void visitMethodInvocation(MethodInvocationTree mi, Void x) {
+                            String n = name(mi);
+                            if (WAITS.contains(n)) waitPos.add(new long[]{sp.getStartPosition(u, mi), line(u, mi)});
+                            return super.visitMethodInvocation(mi, x);
+                        }
+                    }.scan(mt.getBody(), null);
+                }
+                Void r = super.visitMethod(mt, v);
+                method = prev;
+                waitPos = prevW;
+                return r;
+            }
+
+            String name(MethodInvocationTree mi) {
+                ExpressionTree s = mi.getMethodSelect();
+                if (s instanceof MemberSelectTree) return ((MemberSelectTree) s).getIdentifier().toString();
+                if (s instanceof IdentifierTree) return ((IdentifierTree) s).getName().toString();
+                return "";
+            }
+
+            @Override public Void visitMethodInvocation(MethodInvocationTree mi, Void v) {
+                record(mi, mi.getMethodSelect());
+                return super.visitMethodInvocation(mi, v);
+            }
+
+            @Override public Void visitMemberReference(MemberReferenceTree mr, Void v) {
+                record(mr, mr.getQualifierExpression());
+                return super.visitMemberReference(mr, v);
+            }
+
+            void record(ExpressionTree call, ExpressionTree sel) {
+                if (method == null) return;
+                Element el = trees.getElement(getCurrentPath());
+                ExecutableElement ee = el instanceof ExecutableElement ? (ExecutableElement) el : null;
+                if (ee != null && ee.getKind() == ElementKind.CONSTRUCTOR) return;
+                Element owner = ee != null ? ee.getEnclosingElement() : null;
+                String ownerName = owner instanceof TypeElement ? ((TypeElement) owner).getQualifiedName().toString() : null;
+                // inherited methods (repository.save() from JpaRepository): use the receiver's own type
+                String recvName = null;
+                ExpressionTree recv = null;
+                if (call instanceof MethodInvocationTree && sel instanceof MemberSelectTree) recv = ((MemberSelectTree) sel).getExpression();
+                if (call instanceof MemberReferenceTree) recv = sel;
+                if (recv != null) {
+                    TypeMirror rt = trees.getTypeMirror(new TreePath(getCurrentPath(), recv));
+                    if (rt != null) recvName = typeName(rt);
+                }
+                String target = ownerName != null && localTypes.contains(ownerName) ? ownerName
+                        : (recvName != null && localTypes.contains(recvName) ? recvName : null);
+                if (target == null) return;
+                // a method the compiler could not find (it comes from a library missing from the
+                // classpath, e.g. JpaRepository.save): the receiver's type is still exact
+                String mname = ee != null ? ee.getSimpleName().toString()
+                        : (call instanceof MethodInvocationTree && sel instanceof MemberSelectTree ? ((MemberSelectTree) sel).getIdentifier().toString()
+                        : call instanceof MemberReferenceTree ? ((MemberReferenceTree) call).getName().toString() : null);
+                if (mname == null) return;
+                List<String> tos = new ArrayList<>();
+                String kind = "direct";
+                List<String> impls = implsOf.get(target);
+                boolean isIface = false;
+                Element te = owner;
+                if (target.equals(recvName) && recvName != null && !recvName.equals(ownerName)) te = null;
+                TypeElement tt = te instanceof TypeElement ? (TypeElement) te : null;
+                if (tt == null || !((TypeElement) tt).getQualifiedName().toString().equals(target)) tt = null;
+                if (tt != null) isIface = tt.getKind() == ElementKind.INTERFACE;
+                else isIface = impls != null && !impls.isEmpty();
+                if (isIface && impls != null && !impls.isEmpty() && (ee == null || !ee.getModifiers().contains(Modifier.STATIC))) {
+                    kind = "interface";
+                    for (String i : impls) tos.add(i + "#" + mname);
+                } else tos.add(target + "#" + mname);
+                // context: parallel / condition / loop / lambda in a stream
+                String par = null;
+                boolean cond = false, loop = false;
+                Tree child = null;
+                for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
+                    Tree t = p.getLeaf();
+                    if (t instanceof MethodTree || t instanceof ClassTree) break;
+                    if (t instanceof IfTree && child != null && child != ((IfTree) t).getCondition()) cond = true;
+                    if (t instanceof ConditionalExpressionTree && child != null && child != ((ConditionalExpressionTree) t).getCondition()) cond = true;
+                    if (t instanceof CaseTree || t instanceof CatchTree) cond = true;
+                    if (t instanceof ForLoopTree || t instanceof EnhancedForLoopTree || t instanceof WhileLoopTree || t instanceof DoWhileLoopTree) {
+                        if (child != null && (t instanceof EnhancedForLoopTree ? child == ((EnhancedForLoopTree) t).getStatement()
+                                : t instanceof ForLoopTree ? child == ((ForLoopTree) t).getStatement()
+                                : t instanceof WhileLoopTree ? child == ((WhileLoopTree) t).getStatement()
+                                : true)) loop = true;
+                    }
+                    if (t instanceof LambdaExpressionTree || t instanceof MemberReferenceTree) {
+                        Tree parent = p.getParentPath() != null ? p.getParentPath().getLeaf() : null;
+                        if (parent instanceof MethodInvocationTree) {
+                            String pn = name((MethodInvocationTree) parent);
+                            if (ASYNC.contains(pn) && par == null) {
+                                long pos = sp.getStartPosition(u, parent);
+                                String g = null;
+                                for (long[] w : waitPos) if (w[0] > pos) { g = "wait@" + w[1]; break; }
+                                par = g != null ? g : "async@" + line(u, parent);
+                            }
+                            if (STREAM_LOOPS.contains(pn)) loop = true;
+                            if ("parallelStream".equals(pn)) par = "par@" + line(u, parent);
+                        }
+                    }
+                    if (t instanceof MethodInvocationTree && t != call) {
+                        ExpressionTree ms = ((MethodInvocationTree) t).getMethodSelect();
+                        if (ms.toString().contains("parallelStream()") && par == null) par = "par@" + line(u, t);
+                    }
+                    child = t;
+                }
+                // @Async on the target: runs on another thread, the caller does not wait
+                if (ee != null && ee.getAnnotationMirrors().stream().anyMatch(a -> a.getAnnotationType().toString().endsWith(".Async"))) {
+                    if (par == null) par = "async@" + line(u, call);
+                }
+                if (nCalls++ > 0) calls.append(',');
+                calls.append("{\"from\":").append(q(method)).append(",\"to\":[");
+                for (int i = 0; i < tos.size(); i++) { if (i > 0) calls.append(','); calls.append(q(tos.get(i))); }
+                String txt = call.toString().replace('\n', ' ');
+                if (txt.length() > 120) txt = txt.substring(0, 120);
+                calls.append("],\"kind\":").append(q(kind)).append(",\"line\":").append(line(u, call)).append(",\"col\":").append(col(u, call))
+                     .append(",\"eline\":").append(eline(u, call)).append(",\"ecol\":").append(ecol(u, call))
+                     .append(",\"par\":").append(q(par)).append(",\"cond\":").append(cond).append(",\"loop\":").append(loop)
+                     .append(",\"text\":").append(q(txt)).append('}');
+            }
+        }.scan(u, null);
+    }
+}
+'''
+TS_HELPER = r'''// projmap React helper: reads a React / Next.js project with the TypeScript compiler's own parser
+// (it understands .js, .jsx, .ts and .tsx) and prints exact facts as JSON: imports (static,
+// dynamic, lazy, require), every <Route> and route object with the components it renders, and
+// every call to imported code with where it is and whether it runs in parallel (Promise.all),
+// only under a condition, in a loop, in an effect or in an event handler.
+// It only reads files. Run: node ts_helper.js <project dir> [folders to look for typescript in...]
+"use strict";
+const fs = require("fs");
+const path = require("path");
+
+const root = path.resolve(process.argv[2] || ".");
+const extra = process.argv.slice(3);
+
+function findTs() {
+  const tries = [root, ...extra];
+  let d = root;
+  for (let i = 0; i < 6; i++) { d = path.dirname(d); tries.push(d); }
+  for (const t of tries) {
+    try { return { ts: require(require.resolve("typescript", { paths: [t] })), from: t }; } catch (e) { /* next */ }
+    try { const p = path.join(t, "typescript"); if (fs.existsSync(path.join(p, "lib", "typescript.js"))) return { ts: require(path.join(p, "lib", "typescript.js")), from: p }; } catch (e) { /* next */ }
+    try { const p = path.join(t, "node_modules", "typescript", "lib", "typescript.js"); if (fs.existsSync(p)) return { ts: require(p), from: p }; } catch (e) { /* next */ }
+  }
+  return null;
+}
+
+const found = findTs();
+if (!found) { console.log(JSON.stringify({ error: "the TypeScript package was not found (project node_modules, global npm or VS Code)" })); process.exit(0); }
+const ts = found.ts;
+
+const SKIP = new Set(["node_modules", "build", "dist", "coverage", ".next", "out", ".git", "storybook-static", "cypress", "__tests__", "__mocks__", ".turbo", ".cache"]);
+const files = [];
+(function walk(d) {
+  let ents = [];
+  try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
+  for (const e of ents) {
+    const p = path.join(d, e.name);
+    if (e.isDirectory()) { if (!SKIP.has(e.name) && !e.name.startsWith(".")) walk(p); }
+    else if (/\.(jsx?|tsx?|mjs)$/.test(e.name) && !/\.(test|spec|stories|cy|d)\.[jt]sx?$/.test(e.name)) files.push(p);
+  }
+})(root);
+
+const rel = p => path.relative(root, p).split(path.sep).join("/");
+const out = { tool: "typescript " + ts.version, from: rel(found.from) || found.from, files: {} };
+
+const PAR = new Set(["all", "allSettled", "race", "any"]);
+const LOOPS = new Set(["map", "forEach", "flatMap", "filter", "reduce", "some", "every", "find"]);
+
+for (const file of files) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { continue; }
+  if (text.length > 1500000) continue;
+  const kind = /\.tsx$/.test(file) ? ts.ScriptKind.TSX : /\.ts$/.test(file) ? ts.ScriptKind.TS : ts.ScriptKind.JSX;
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  const pos = n => { const s = sf.getLineAndCharacterOfPosition(n.getStart(sf)); return [s.line + 1, s.character + 1]; };
+  const end = n => { const s = sf.getLineAndCharacterOfPosition(n.getEnd()); return [s.line + 1, s.character + 1]; };
+  const F = { imports: [], routes: [], calls: [], jsx: [], consts: {} };
+  out.files[rel(file)] = F;
+
+  const strOf = e => {
+    if (!e) return null;
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+    if (ts.isIdentifier(e) && F.consts[e.text] !== undefined) return F.consts[e.text];
+    if (ts.isPropertyAccessExpression(e)) { const k = e.getText(sf); if (F.consts[k] !== undefined) return F.consts[k]; }
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const a = strOf(e.left), b = strOf(e.right);
+      return a !== null && b !== null ? a + b : null;
+    }
+    if (ts.isTemplateExpression(e)) {
+      let s = e.head.text;
+      for (const sp of e.templateSpans) { const v = strOf(sp.expression); if (v === null) return null; s += v + sp.literal.text; }
+      return s;
+    }
+    if (ts.isParenthesizedExpression(e) || ts.isAsExpression && ts.isAsExpression(e)) return strOf(e.expression);
+    return null;
+  };
+
+  // constants (for paths written as ROUTES.HOME or const HOME = "/")
+  const collectConsts = (n, prefix) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const v = strOf(n.initializer);
+      if (v !== null) F.consts[n.name.text] = v;
+      let init = n.initializer;
+      while (init && (ts.isAsExpression && ts.isAsExpression(init) || ts.isParenthesizedExpression(init))) init = init.expression;
+      if (init && ts.isObjectLiteralExpression(init)) objConsts(init, n.name.text);
+    }
+    ts.forEachChild(n, c => collectConsts(c));
+  };
+  const objConsts = (obj, prefix) => {
+    for (const p of obj.properties) {
+      if (!ts.isPropertyAssignment(p)) continue;
+      const k = prefix + "." + p.name.getText(sf).replace(/["']/g, "");
+      const v = strOf(p.initializer);
+      if (v !== null) F.consts[k] = v;
+      if (ts.isObjectLiteralExpression(p.initializer)) objConsts(p.initializer, k);
+    }
+  };
+  collectConsts(sf);
+
+  // imports
+  const imported = new Map();   // local name -> {spec, imported}
+  const addImp = (local, spec, imp, n, how) => { imported.set(local, { spec, imp }); F.imports.push({ local, spec, imported: imp, line: pos(n)[0], how }); };
+  const findDynamicImport = n => {
+    let spec = null;
+    const look = x => {
+      if (spec) return;
+      if (ts.isCallExpression(x) && x.expression.kind === ts.SyntaxKind.ImportKeyword && x.arguments[0]) spec = strOf(x.arguments[0]);
+      else if (ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === "require" && x.arguments[0]) spec = strOf(x.arguments[0]);
+      ts.forEachChild(x, look);
+    };
+    look(n);
+    return spec;
+  };
+  const visitTop = n => {
+    if (ts.isImportDeclaration(n) && n.moduleSpecifier) {
+      const spec = strOf(n.moduleSpecifier);
+      const c = n.importClause;
+      if (c) {
+        if (c.name) addImp(c.name.text, spec, "default", n, "import");
+        if (c.namedBindings) {
+          if (ts.isNamespaceImport(c.namedBindings)) addImp(c.namedBindings.name.text, spec, "*", n, "import");
+          else for (const el of c.namedBindings.elements) addImp(el.name.text, spec, (el.propertyName || el.name).text, n, "import");
+        }
+      }
+    }
+    if (ts.isVariableStatement(n)) {
+      for (const d of n.declarationList.declarations) {
+        if (!d.initializer) continue;
+        // const X = lazy(() => import("./X")) / Loadable({loader: ...}) / dynamic(...) / require("./X")
+        const spec = findDynamicImport(d.initializer);
+        if (spec && ts.isIdentifier(d.name)) addImp(d.name.text, spec, "default", d, "dynamic");
+        if (spec && ts.isObjectBindingPattern(d.name)) for (const el of d.name.elements) addImp(el.name.getText(sf), spec, (el.propertyName || el.name).getText(sf), d, "require");
+      }
+    }
+    if (ts.isExportDeclaration(n) && n.moduleSpecifier) F.imports.push({ local: "", spec: strOf(n.moduleSpecifier), imported: "*", line: pos(n)[0], how: "reexport" });
+    ts.forEachChild(n, c => { if (ts.isVariableStatement(c) || ts.isImportDeclaration(c)) visitTop(c); });
+  };
+  ts.forEachChild(sf, visitTop);
+
+  const tagName = n => n.tagName.getText(sf);
+  // component names inside a route's element/render/component value, outermost first
+  const compsIn = e => {
+    const names = [];
+    const look = x => {
+      if (!x) return;
+      if (ts.isJsxElement(x)) names.push(tagName(x.openingElement));
+      else if (ts.isJsxSelfClosingElement(x)) names.push(tagName(x));
+      else if (ts.isIdentifier(x) && /^[A-Z]/.test(x.text) && !names.includes(x.text)) names.push(x.text);
+      else if (ts.isIdentifier(x) && /^[a-z]/.test(x.text) && funcs.has(x.text)) { look(funcs.get(x.text)); return; }
+      else if (ts.isPropertyAccessExpression(x) && x.expression.kind === ts.SyntaxKind.ThisKeyword && funcs.has(x.name.text)) { look(funcs.get(x.name.text)); return; }
+      ts.forEachChild(x, look);
+    };
+    look(e);
+    return names.filter(nm => !/^(Route|Routes|Switch|Navigate|Redirect|Fragment|React\.Fragment|Outlet)$/.test(nm));
+  };
+  // local functions and class methods by name (render={this.renderX} / render={renderX})
+  const funcs = new Map();
+  const collectFuncs = n => {
+    if (ts.isFunctionDeclaration(n) && n.name) funcs.set(n.name.text, n.body || n);
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) funcs.set(n.name.text, n.initializer);
+    if ((ts.isMethodDeclaration(n) || ts.isPropertyDeclaration(n)) && n.name && ts.isIdentifier(n.name)) funcs.set(n.name.text, n.body || n.initializer || n);
+    ts.forEachChild(n, collectFuncs);
+  };
+  collectFuncs(sf);
+
+  const attr = (opening, name) => {
+    for (const a of opening.attributes.properties) if (ts.isJsxAttribute(a) && a.name.getText(sf) === name) return a;
+    return null;
+  };
+  const attrExpr = a => !a ? null : !a.initializer ? true : ts.isJsxExpression(a.initializer) ? a.initializer.expression : a.initializer;
+
+  // JSX <Route> trees
+  const jsxRoutes = (n, parents) => {
+    let opening = null, children = [];
+    if (ts.isJsxElement(n)) { opening = n.openingElement; children = n.children; }
+    else if (ts.isJsxSelfClosingElement(n)) opening = n;
+    if (opening && /(^|\.)Route$/.test(tagName(opening))) {
+      const pA = attr(opening, "path");
+      const pe = attrExpr(pA);
+      let paths = [];
+      if (pe && pe !== true) {
+        if (ts.isArrayLiteralExpression(pe)) paths = pe.elements.map(strOf).filter(x => x !== null);
+        else { const v = strOf(pe); if (v !== null) paths = [v]; }
+      }
+      const index = !!attr(opening, "index") && attrExpr(attr(opening, "index")) !== false;
+      let comps = [], via = "";
+      for (const k of ["element", "component", "Component", "render", "children"]) {
+        const a = attr(opening, k);
+        if (a) { comps = compsIn(attrExpr(a)); via = k; if (comps.length) break; }
+      }
+      if (!comps.length && children.length) { comps = []; for (const c of children) if (!(ts.isJsxElement(c) && /(^|\.)Route$/.test(tagName(c.openingElement))) && !(ts.isJsxSelfClosingElement(c) && /(^|\.)Route$/.test(tagName(c)))) comps.push(...compsIn(c)); via = comps.length ? "children" : ""; }
+      const redirect = (() => { const nav = []; const look = x => { if (ts.isJsxSelfClosingElement(x) && /Navigate|Redirect/.test(tagName(x))) { const t = strOf(attrExpr(attr(x, "to"))); if (t) nav.push(t); } ts.forEachChild(x, look); }; look(opening); for (const c of children) look(c); return nav[0] || null; })();
+      const ps = paths.length ? paths : [null];
+      for (const p of ps) F.routes.push({ path: p, index, parents: parents.slice(), comps, via, redirect, line: pos(opening)[0], kind: "jsx" });
+      const np = paths.length ? parents.concat([paths[0]]) : parents;
+      for (const c of children) jsxRoutes(c, np);
+      return;
+    }
+    ts.forEachChild(n, c => jsxRoutes(c, parents));
+  };
+  jsxRoutes(sf, []);
+
+  // route objects: { path: "/x", element: <X/>, children: [...] } (createBrowserRouter, useRoutes, arrays)
+  const propOf = (obj, name) => obj.properties.find(p => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name && p.name.getText(sf).replace(/["']/g, "") === name);
+  const objRoutes = (n, parents) => {
+    if (ts.isObjectLiteralExpression(n)) {
+      const pp = propOf(n, "path"), ip = propOf(n, "index");
+      const keys = ["element", "Component", "component", "lazy", "children", "render"];
+      if ((pp || ip) && keys.some(k => propOf(n, k))) {
+        const p = pp && ts.isPropertyAssignment(pp) ? strOf(pp.initializer) : null;
+        let comps = [], lazy = null;
+        for (const k of ["element", "Component", "component", "render"]) {
+          const pr = propOf(n, k);
+          if (pr) { comps = compsIn(ts.isPropertyAssignment(pr) ? pr.initializer : pr.name); if (comps.length) break; }
+        }
+        const lp = propOf(n, "lazy");
+        if (lp && ts.isPropertyAssignment(lp)) lazy = findDynamicImport(lp.initializer);
+        F.routes.push({ path: p, index: !!ip, parents: parents.slice(), comps, via: "object", lazy, redirect: null, line: pos(n)[0], kind: "object" });
+        const ch = propOf(n, "children");
+        if (ch && ts.isPropertyAssignment(ch)) objRoutes(ch.initializer, p !== null ? parents.concat([p]) : parents);
+        return;
+      }
+    }
+    ts.forEachChild(n, c => objRoutes(c, parents));
+  };
+  objRoutes(sf, []);
+
+  // calls to imported code and rendered components, with their context
+  const walk = (n, ctx) => {
+    let c = ctx;
+    if (ts.isIfStatement(n)) {
+      walk(n.expression, ctx);
+      walk(n.thenStatement, Object.assign({}, ctx, { cond: true }));
+      if (n.elseStatement) walk(n.elseStatement, Object.assign({}, ctx, { cond: true }));
+      return;
+    }
+    if (ts.isConditionalExpression(n)) {
+      walk(n.condition, ctx);
+      walk(n.whenTrue, Object.assign({}, ctx, { cond: true }));
+      walk(n.whenFalse, Object.assign({}, ctx, { cond: true }));
+      return;
+    }
+    if (ts.isBinaryExpression(n) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(n.operatorToken.kind)) {
+      walk(n.left, ctx);
+      walk(n.right, Object.assign({}, ctx, { cond: true }));
+      return;
+    }
+    if (ts.isSwitchStatement(n) || ts.isCatchClause(n)) c = Object.assign({}, ctx, { cond: true });
+    if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n)) c = Object.assign({}, ctx, { loop: true });
+    if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(n.name.getText(sf))) c = Object.assign({}, ctx, { handler: n.name.getText(sf) });
+    if ((ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isPropertyDeclaration(n)) && n.name && /^(handle|on)[A-Z]/.test(n.name.getText(sf))) c = Object.assign({}, ctx, { handler: n.name.getText(sf) });
+    if (ts.isCallExpression(n)) {
+      const callee = n.expression;
+      const cname = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+      if (cname === "useEffect" || cname === "useLayoutEffect") { for (const a of n.arguments) walk(a, Object.assign({}, ctx, { effect: true })); walk(callee, ctx); return; }
+      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Promise" && PAR.has(callee.name.text)) {
+        for (const a of n.arguments) walk(a, Object.assign({}, ctx, { par: "all@" + pos(n)[0] }));
+        return;
+      }
+      if (ts.isPropertyAccessExpression(callee) && LOOPS.has(callee.name.text)) {
+        walk(callee.expression, ctx);
+        for (const a of n.arguments) walk(a, Object.assign({}, ctx, { loop: true }));
+        return;
+      }
+      // the call itself: f(), ns.f(), obj.method() where f / ns / obj was imported
+      let local = null, member = null;
+      if (ts.isIdentifier(callee)) local = callee.text;
+      else if (ts.isPropertyAccessExpression(callee)) {
+        let base = callee.expression;
+        while (ts.isPropertyAccessExpression(base)) base = base.expression;
+        if (ts.isIdentifier(base)) { local = base.text; member = callee.name.text; }
+      }
+      if (local && imported.has(local)) {
+        const s = pos(n), e = end(n);
+        F.calls.push({ local, member, line: s[0], col: s[1], eline: e[0], ecol: e[1], par: ctx.par || null, cond: !!ctx.cond, loop: !!ctx.loop, effect: !!ctx.effect, handler: ctx.handler || null, text: n.getText(sf).slice(0, 100) });
+      }
+    }
+    if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+      const t = tagName(n).split(".")[0];
+      if (imported.has(t)) { const s = pos(n), e = end(n); F.jsx.push({ local: t, line: s[0], col: s[1], eline: e[0], ecol: e[1], cond: !!ctx.cond, loop: !!ctx.loop }); }
+    }
+    ts.forEachChild(n, x => walk(x, c));
+  };
+  walk(sf, {});
+}
+console.log(JSON.stringify(out));
+'''
+EXACT = {"enabled": True, "report": []}
+
+
+def helper_source(name):
+    files = {"go": ("go_helper.go", GO_HELPER), "java": ("JavaHelper.java", JAVA_HELPER), "ts": ("ts_helper.js", TS_HELPER)}
+    fname, embedded = files[name]
+    if embedded:
+        return embedded
+    return read(os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers", fname))
+
+
+def run_helper(cmd, cwd, timeout, env=None):
+    """Run a helper; returns (parsed JSON or None, short reason when it failed)."""
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           env=env, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None, f"{cmd[0]} is not installed"
+    except subprocess.TimeoutExpired:
+        return None, f"took longer than {timeout}s"
+    out = (r.stdout or "").strip()
+    start = out.find("{")
+    if start < 0:
+        err = (r.stderr or "").strip().splitlines()
+        return None, (err[-1] if err else f"exit code {r.returncode}")[:200]
+    try:
+        return json.loads(out[start:]), ""
+    except ValueError:
+        return None, "unreadable output"
+
+
+def exact_note(module, eco, ok, detail):
+    EXACT["report"].append({"module": module, "ecosystem": eco, "exact": ok, "detail": detail})
+    say(_c("32" if ok else "33", ("exact: " if ok else "patterns only: ") + detail))
+
+
+def go_exact(root, module):
+    if not EXACT["enabled"]:
+        exact_note(module, "Go", False, "exact mode turned off (--no-exact)")
+        return None
+    go = shutil.which("go")
+    if not go:
+        exact_note(module, "Go", False, "Go is not installed on this machine, so calls were found by reading patterns")
+        return None
+    tmp = tempfile.mkdtemp(prefix="projmap-go-")
+    try:
+        with open(os.path.join(tmp, "main.go"), "w", encoding="utf-8") as fh:
+            fh.write(helper_source("go"))
+        with open(os.path.join(tmp, "go.mod"), "w", encoding="utf-8") as fh:
+            fh.write("module projmaphelper\n\ngo 1.18\n")
+        say("Reading the Go code with the Go type checker (first run can take a minute)...")
+        env = dict(os.environ, GOTOOLCHAIN="local", GOFLAGS="-mod=mod", GOWORK="off")
+        data, why = run_helper([go, "run", ".", os.path.abspath(root)], tmp, 900, env)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if not data or not data.get("funcs"):
+        exact_note(module, "Go", False, "the Go type checker could not read this module" + (f" ({why})" if why else ""))
+        return None
+    exact_note(module, "Go", True, f"{data['tool']} resolved {len(data.get('calls') or [])} calls between "
+               f"{len(data['funcs'])} functions in {data['packages']} packages")
+    return data
+
+
+GRADLE_INIT = """allprojects {
+  afterEvaluate { p ->
+    p.tasks.register("projmapClasspath") {
+      doLast {
+        def ss = p.extensions.findByName("sourceSets")
+        if (ss != null && ss.findByName("main") != null) {
+          println("PROJMAP_CP=" + ss.main.compileClasspath.files.join(File.pathSeparator))
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def tool_cmd(path):
+    """On Windows .bat/.cmd scripts must go through cmd.exe."""
+    if os.name == "nt" and path.lower().endswith((".bat", ".cmd")):
+        return ["cmd", "/c", path]
+    return [path]
+
+
+def java_classpath(root):
+    """The project's compile classpath from Gradle or Maven, offline (only jars already downloaded).
+    Without it the Java compiler still reads the project's own code exactly; only library types
+    (and so annotation values written as library constants) stay unknown."""
+    tmp = tempfile.mkdtemp(prefix="projmap-cp-")
+    try:
+        if any(os.path.isfile(os.path.join(root, f)) for f in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")):
+            gw = os.path.join(root, "gradlew.bat" if os.name == "nt" else "gradlew")
+            exe = gw if os.path.isfile(gw) else shutil.which("gradle")
+            if not exe:
+                return "", "Gradle not found"
+            init = os.path.join(tmp, "projmap.init.gradle")
+            with open(init, "w", encoding="utf-8") as fh:
+                fh.write(GRADLE_INIT)
+            say("Asking Gradle (offline) for the project's classpath...")
+            try:
+                r = subprocess.run(tool_cmd(exe) + ["-q", "--offline", "-I", init, "projmapClasspath"], cwd=root,
+                                   capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return "", f"Gradle did not answer ({e.__class__.__name__})"
+            cps = [l.split("=", 1)[1] for l in (r.stdout or "").splitlines() if l.startswith("PROJMAP_CP=")]
+            if not cps:
+                lines = [l for l in (r.stderr or "").splitlines() if l.strip() and not l.startswith(("Picked up", "OpenJDK"))]
+                wrong = next((i for i, l in enumerate(lines) if "What went wrong" in l), None)
+                err = lines[wrong + 1:] if wrong is not None else lines
+                return "", "Gradle could not give the classpath offline" + (f": {err[0][:120].rstrip(':')}" if err else "")
+            return os.pathsep.join(cps), ""
+        if os.path.isfile(os.path.join(root, "pom.xml")):
+            mw = os.path.join(root, "mvnw.cmd" if os.name == "nt" else "mvnw")
+            exe = mw if os.path.isfile(mw) else shutil.which("mvn")
+            if not exe:
+                return "", "Maven not found"
+            outf = os.path.join(tmp, "cp.txt")
+            say("Asking Maven (offline) for the project's classpath...")
+            try:
+                r = subprocess.run(tool_cmd(exe) + ["-q", "-o", "dependency:build-classpath", "-Dmdep.outputFile=" + outf,
+                                                    "-Dmdep.appendOutput=true", "-Dmdep.includeScope=compile"],
+                                   cwd=root, capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return "", f"Maven did not answer ({e.__class__.__name__})"
+            txt = read(outf).strip().replace("\n", os.pathsep) if os.path.isfile(outf) else ""
+            if not txt:
+                return "", "Maven could not give the classpath offline"
+            return txt, ""
+        return "", "no Gradle or Maven build file"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def java_exact(root, module):
+    if not EXACT["enabled"]:
+        exact_note(module, "Java", False, "exact mode turned off (--no-exact)")
+        return None
+    java = shutil.which("java")
+    if not java:
+        exact_note(module, "Java", False, "Java is not installed on this machine, so calls were found by reading patterns")
+        return None
+    cp, cp_why = java_classpath(root)
+    tmp = tempfile.mkdtemp(prefix="projmap-java-")
+    try:
+        hp = os.path.join(tmp, "JavaHelper.java")
+        with open(hp, "w", encoding="utf-8") as fh:
+            fh.write(helper_source("java"))
+        cpf = os.path.join(tmp, "cp.txt")
+        with open(cpf, "w", encoding="utf-8") as fh:
+            fh.write(cp)
+        say("Reading the Java code with the Java compiler (javac)...")
+        data, why = run_helper([java, hp, os.path.abspath(root), cpf], tmp, 900)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if not data or "classes" not in data:
+        why = (data or {}).get("error") or why
+        exact_note(module, "Java", False, "the Java compiler could not read this project" + (f" ({why})" if why else "")
+                   + " (it needs a JDK, not only a JRE)")
+        return None
+    detail = f"{data['tool']} resolved {len(data['calls'])} calls in {len(data['classes'])} classes"
+    detail += "; library classpath from the build tool" if data.get("classpath") else \
+        f"; without the library classpath ({cp_why}), so only the project's own code is typed"
+    exact_note(module, "Spring Boot", True, detail)
+    return data
+
+
+def typescript_places():
+    """Where a TypeScript compiler may already be on this machine (besides the project itself)."""
+    places = []
+    if os.environ.get("PROJMAP_TYPESCRIPT"):
+        places.append(os.environ["PROJMAP_TYPESCRIPT"])
+    npm = shutil.which("npm")
+    if npm:
+        try:
+            r = subprocess.run(tool_cmd(npm) + ["root", "-g"], capture_output=True, text=True, timeout=30)
+            if r.stdout.strip():
+                places.append(r.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    home = os.path.expanduser("~")
+    for base in (os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if base:
+            places.append(os.path.join(base, "Programs", "Microsoft VS Code", "resources", "app", "extensions", "node_modules"))
+            places.append(os.path.join(base, "Microsoft VS Code", "resources", "app", "extensions", "node_modules"))
+    places += ["/Applications/Visual Studio Code.app/Contents/Resources/app/extensions/node_modules",
+               "/usr/share/code/resources/app/extensions/node_modules", "/usr/lib/code/extensions/node_modules",
+               os.path.join(home, ".vscode-server", "bin")]
+    return [p for p in places if p and os.path.isdir(p)]
+
+
+def ts_exact(root, module):
+    if not EXACT["enabled"]:
+        exact_note(module, "React", False, "exact mode turned off (--no-exact)")
+        return None
+    node = shutil.which("node")
+    if not node:
+        exact_note(module, "React", False, "Node.js is not installed on this machine, so routes and calls were found by reading patterns")
+        return None
+    tmp = tempfile.mkdtemp(prefix="projmap-ts-")
+    try:
+        hp = os.path.join(tmp, "ts_helper.js")
+        with open(hp, "w", encoding="utf-8") as fh:
+            fh.write(helper_source("ts"))
+        say("Reading the React code with the TypeScript parser...")
+        data, why = run_helper([node, hp, os.path.abspath(root)] + typescript_places(), tmp, 900)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if not data or "files" not in data:
+        why = (data or {}).get("error") or why
+        exact_note(module, "React", False, "the TypeScript parser could not be used" + (f": {why}" if why else "")
+                   + ". Run npm install in the project (or install VS Code), then run projmap again")
+        return None
+    n_routes = sum(len(F["routes"]) for F in data["files"].values())
+    n_calls = sum(len(F["calls"]) for F in data["files"].values())
+    exact_note(module, "React", True, f"{data['tool']} read {len(data['files'])} files: {n_routes} routes, "
+               f"{n_calls} calls to project code")
+    return data
+
+
+def terraform_check(root, module, stacks):
+    """Terraform's dependency order comes only from references in the configuration (and
+    depends_on); projmap reads the whole HCL configuration, so it sees every one of them. If Terraform
+    is installed and a stack was already initialised (terraform init), `terraform validate` confirms
+    the configuration is consistent. validate never reads state or contacts the cloud."""
+    detail = (f"read the full HCL configuration of {len(stacks)} folders: every reference and depends_on, "
+              "which is all Terraform itself uses to order its work")
+    tf = shutil.which("terraform") if EXACT["enabled"] else None
+    checked, bad = [], []
+    if tf:
+        for st in stacks:
+            d = os.path.join(root, st) if st != "." else root
+            if not os.path.isdir(os.path.join(d, ".terraform")):
+                continue
+            try:
+                r = subprocess.run(tool_cmd(tf) + ["-chdir=" + d, "validate", "-json", "-no-color"], capture_output=True,
+                                   text=True, timeout=180, env=dict(os.environ, TF_IN_AUTOMATION="1", TF_INPUT="0"))
+                res = json.loads(r.stdout or "{}")
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                continue
+            checked.append(st)
+            if not res.get("valid", True):
+                msgs = [x.get("summary", "") for x in res.get("diagnostics", []) if x.get("severity") == "error"]
+                bad.append(f"{st}: " + "; ".join(msgs[:2]))
+        if checked:
+            detail += f"; terraform validate confirmed {len(checked) - len(bad)} of {len(checked)} initialised stacks"
+            if bad:
+                detail += " (problems: " + " | ".join(bad[:3]) + ")"
+        else:
+            detail += "; terraform validate was not run because no stack has been initialised here (terraform init)"
+    exact_note(module, "Terraform", True, detail)
+
+
 class Model:
     def __init__(self):
+        self.bodies = {}
+        self.exact_calls = {}   # caller node -> [{to, line, col, eline, ecol, par, cond, loop, defer}] from a compiler
+        self.exact_edges = set()
         self.nodes = {}
         self.edges = {}
         self.entries = []
@@ -302,12 +1840,167 @@ class Model:
                                    "line": line, "group": group or label, "detail": detail or "",
                                    "module": module, "snippet": snippet or "", "symbol": symbol or "",
                                    "extra": extra or [], "hint": hint or ""}
+            if getattr(snippet, "full", ""):
+                self.bodies[nid] = snippet.full
         else:
+            if getattr(snippet, "full", "") and nid not in self.bodies:
+                self.bodies[nid] = snippet.full
             for k, v in (("file", file), ("line", line), ("detail", detail), ("snippet", snippet),
                          ("symbol", symbol)):
                 if v and not n.get(k):
                     n[k] = v
         return nid
+
+    # ---- call order: which call comes first, and which run at the same time ----
+    PAR_OPEN = [r"\bgo\s+func\s*\([^)]*\)\s*\{", r"\.Go\(\s*func\s*\([^)]*\)\s*(?:error\s*)?\{",
+                r"\b(?:supplyAsync|runAsync)\s*\(", r"\bPromise\.(?:all|allSettled|race|any)\s*\(",
+                r"\b(?:Mono|Flux)\.(?:zip|merge|when)\s*\(", r"\b\w*[Ee]xecutor\w*\.(?:submit|execute)\s*\(",
+                r"\bparallel\(\s*\)?"]
+    COND_OPEN = [r"\bif\b[^{]{0,200}?\{", r"\belse\s*\{", r"\bswitch\b[^{]{0,120}\{",
+                 r"\bcatch\s*\([^)]*\)\s*\{", r"\bselect\s*\{"]
+    LOOP_OPEN = [r"\bfor\b[^{]{0,200}?\{", r"\bwhile\s*\([^)]*\)\s*\{",
+                 r"\.(?:forEach|map|flatMap)\s*\("]
+
+    def _spans(self, masked, pats, body_only=False):
+        out = []
+        for pat in pats:
+            for m in re.finditer(pat, masked):
+                last = masked[m.end() - 1]
+                if last in "{(":
+                    end = match_close(masked, m.end() - 1, last, "}" if last == "{" else ")")
+                else:
+                    nl = masked.find("\n", m.end())
+                    end = nl if nl >= 0 else len(masked)
+                out.append((m.end() - 1 if body_only and last in "{(" else m.start(), end))
+        return out
+
+    def _call_tokens(self, b):
+        n = self.nodes[b]
+        toks = []
+        lab = n["label"]
+        mm = re.search(r"(\w+)\(\)\s*$", lab)
+        if mm:
+            toks.append(("call", mm.group(1)))
+        sm = re.search(r"(\w+)\(?\)?$", n.get("symbol") or "")
+        if sm and sm.group(1) not in [t for _, t in toks]:
+            toks.append(("call", sm.group(1)))
+        hm = re.match(r"via (\w+)\(\)", n.get("hint") or "")
+        if hm:
+            toks.append(("call", hm.group(1)))
+        d = n.get("detail") or ""
+        dm = re.search(r"(?:call|SQL):\s*(.{6,40})", d)
+        if dm:
+            toks.append(("text", dm.group(1).strip()[:25]))
+        km = re.match(r"Kafka:\s*(\S+)", lab)
+        if km:
+            toks.append(("text", km.group(1)))
+        for lit in re.findall(r"/[\w\-/]{3,}", lab):
+            toks.append(("text", lit))
+        if n["kind"] in ("component", "page"):
+            toks.append(("text", "<" + lab.split(" ")[0].split(".")[-1].rstrip("()")))
+        return toks
+
+    def sequence(self):
+        """For every call, where it sits in the caller (order) and whether it runs in parallel,
+        only under a condition or inside a loop. Static: read from the code, not from a run."""
+        out_edges = {}
+        for (a, b) in self.edges:
+            out_edges.setdefault(a, []).append(b)
+        seq = {}
+        for a, targets in out_edges.items():
+            body = self.bodies.get(a)
+            exact = {}
+            for c in self.exact_calls.get(a, []):
+                if c["to"] not in exact:   # first call to that target decides its place
+                    exact[c["to"]] = c
+            if (not body and not exact) or ":tf:" in a:
+                continue
+            body = body or ""
+            masked = mask_strings(strip_comments(body, "js"), "js")
+            nocom = strip_comments(body, "js")
+            # skip the signature: calls are searched inside the body only
+            bo = masked.find("{")
+            start = bo + 1 if 0 <= bo < 400 and ":mod:" not in a else 0
+            base_line = self.nodes[a].get("line") or 0
+            afile = self.nodes[a].get("file")
+            par = self._spans(masked, self.PAR_OPEN)
+            for gm in re.finditer(r"(?m)^[ \t]*go\s+[\w.]+\s*\(", masked):
+                nl = masked.find("\n", gm.end())
+                par.append((gm.start(), nl if nl >= 0 else len(masked)))
+            waits = [m.start() for m in re.finditer(r"\.Wait\(|\ballOf\(|\.join\(\)|\bawait\b", masked)]
+            cond = self._spans(masked, self.COND_OPEN, True)
+            loop = self._spans(masked, self.LOOP_OPEN, True)
+            found = []
+            base_line = self.nodes[a].get("line") or 0
+            for b, c in exact.items():
+                # the order calls finish in is the order they happen (arguments run first);
+                # deferred calls run when the function returns
+                key = (10 ** 9, c["eline"], c["ecol"]) if c["defer"] else (c["eline"], c["ecol"], 0)
+                found.append((key, b, c["par"], c["cond"], c["loop"], c["line"], True, c["defer"]))
+            for b in targets:
+                if b in exact:
+                    continue
+                pos = None
+                toks = self._call_tokens(b)
+                # the analyzer already knows the exact line ("called from file:line")
+                cm = re.search(r"called from ([^,;:\s]+):(\d+)", self.nodes[b].get("detail") or "")
+                if cm and afile and cm.group(1) == afile and base_line and int(cm.group(2)) >= base_line:
+                    k = int(cm.group(2)) - base_line
+                    off = 0
+                    for _ in range(k):
+                        off = body.find("\n", off) + 1
+                        if off == 0:
+                            break
+                    if off > 0 or k == 0:
+                        ln_end = body.find("\n", off)
+                        line_txt = masked[off:ln_end if ln_end >= 0 else len(body)]
+                        hint_tok = [t for kd, t in toks if kd == "call"]
+                        inner = [mm.start() for t in hint_tok for mm in re.finditer(r"(?<![\w])%s\s*\(" % re.escape(t), line_txt)]
+                        pos = off + (min(inner) if inner else len(line_txt) - len(line_txt.lstrip()))
+                # a whole file/module used by this one: find where its imported names are first called
+                if pos is None and ":mod:" in b:
+                    stem = os.path.splitext(os.path.basename(self.nodes[b].get("file") or b.split(":mod:")[-1]))[0]
+                    for im in re.finditer(r"import\s+(.+?)\s+from\s+['\"]([^'\"]+)['\"]", body, re.S):
+                        if os.path.splitext(os.path.basename(im.group(2)))[0] == stem:
+                            toks = [("call", nm) for nm in re.findall(r"\w+", im.group(1)) if nm not in ("as", "type")] + toks
+                for kind, t in ([] if pos is not None else toks):
+                    if kind == "call":
+                        m = re.search(r"(?<![\w])%s\s*[(<]" % re.escape(t), masked[start:])
+                        if m:
+                            pos = start + m.start()
+                    else:
+                        i = nocom.find(t, start)
+                        if i >= 0:
+                            pos = i
+                    if pos is not None:
+                        break
+                if pos is None:
+                    continue
+                inside = lambda spans: [sp for sp in spans if sp[0] < pos < sp[1]]
+                p_in = inside(par)
+                group = None
+                if p_in:
+                    sp = min(p_in, key=lambda x: x[1] - x[0])
+                    nxt = [w for w in waits if w > sp[1]]
+                    # go-statements / async tasks started one after another, waited for together
+                    head = masked[sp[0]:sp[0] + 40].lstrip(".")
+                    # tasks started one after another and waited for together run at the same time
+                    if nxt and re.match(r"go\b|Go\(|(?:supplyAsync|runAsync)|\w*[Ee]xecutor", head):
+                        group = "w%d" % nxt[0]
+                    else:
+                        group = "s%d" % sp[0]
+                ln = base_line + body.count("\n", 0, pos) if base_line else 0
+                col = pos - body.rfind("\n", 0, pos)
+                found.append(((ln, col, 1), b, group, bool(inside(cond)), bool(inside(loop)), ln or None, False, False))
+            found.sort(key=lambda x: x[0])
+            step, prev_group = 0, object()
+            for key, b, group, c, lp, line, is_exact, dfr in found:
+                if group is None or group != prev_group:
+                    step += 1
+                prev_group = group
+                seq[a + "\t" + b] = {"step": step, "line": line, "par": group, "cond": c, "loop": lp,
+                                      "defer": dfr, "exact": is_exact}
+        return seq
 
     def edge(self, a, b, label=""):
         if a == b or a not in self.nodes or b not in self.nodes:
@@ -722,7 +2415,15 @@ def snippet_of(src, start, end, max_lines=18, max_chars=1400):
     out = "\n".join(l[ind:] for l in lines)
     if len(out) > max_chars:
         out, cut = out[:max_chars], True
-    return out + ("\n..." if cut else "")
+    out = Snip(out + ("\n..." if cut else ""))
+    full = text.splitlines()
+    out.full = "\n".join(l[ind:] if l[:ind].strip() == "" else l for l in full)
+    return out
+
+
+class Snip(str):
+    """Code preview text that also carries the whole body (used to work out call order)."""
+    full = ""
 
 
 def resolve_placeholders(text, cfg):
@@ -787,11 +2488,11 @@ def ann_strings(args, *attrs):
     if not args:
         return []
     for a in attrs:
-        m = re.search(r"\b%s\s*=\s*(\{[^}]*\}|\[[^\]]*\]|\"[^\"]*\"|[\w.]+)" % a, args)
+        m = re.search(r"\b%s\s*=\s*(\{(?:\"[^\"]*\"|[^}\"])*\}|\[[^\]]*\]|\"[^\"]*\"|[\w.]+)" % a, args)
         if m:
             vals = re.findall(r'"([^"]*)"', m.group(1))
             return vals or [m.group(1)]
-    m = re.match(r'^\s*(\{[^}]*\}|\[[^\]]*\]|"[^"]*")', args)
+    m = re.match(r'^\s*(\{(?:"[^"]*"|[^}"])*\}|\[[^\]]*\]|"[^"]*")', args)
     if m:
         return re.findall(r'"([^"]*)"', m.group(1))
     return []
@@ -860,9 +2561,60 @@ class SpringAnalyzer:
             self.db_label = "MongoDB"
 
     # ---------------- parsing ----------------
+    def load_exact(self):
+        self.exact = None
+        if not any(p.endswith(".java") for p in walk(self.root, (".java",))):
+            return   # Kotlin-only projects: javac cannot read them; patterns are used
+        data = java_exact(self.root, self.module)
+        if not data:
+            return
+        cls = data["classes"]
+        simple = {fqn: c["name"] for fqn, c in cls.items()}
+        calls = {}
+        for c in data["calls"]:
+            fq, _, m = c["from"].rpartition("#")
+            if fq in simple:
+                tos = []
+                for t in c["to"]:
+                    tf, _, tm = t.rpartition("#")
+                    if tf in simple:
+                        tos.append((simple[tf], tm, cls[tf]))
+                calls.setdefault((simple[fq], m), []).append(dict(c, to=tos))
+        self.exact = {"classes": {c["name"]: c for c in cls.values()}, "calls": calls}
+        # annotation values worked out by the compiler (constants resolved) replace the raw text
+        for name, ec in self.exact["classes"].items():
+            c = self.classes.get(name)
+            if not c:
+                continue
+            self._exact_anns(c["anns"], ec.get("anns") or {})
+            for em in ec.get("methods") or []:
+                for meth in c["methods"].get(em["name"], []):
+                    if abs((meth.get("line") or 0) - em["line"]) <= 3 or len(c["methods"][em["name"]]) == 1:
+                        self._exact_anns(meth["anns"], em.get("anns") or {})
+
+    @staticmethod
+    def _exact_anns(anns, exact):
+        for an, vals in exact.items():
+            if an not in anns:
+                continue
+            parts = []
+            for k, v in vals.items():
+                if k == "_src":
+                    continue
+                items = v if isinstance(v, list) else [v]
+                if k == "method":
+                    parts.append(f"{k} = {{{', '.join('RequestMethod.' + str(x) for x in items)}}}")
+                elif len(items) == 1:
+                    parts.append(f"{k} = {json.dumps(str(items[0]))}")
+                else:
+                    parts.append(f"{k} = {{{', '.join(json.dumps(str(x)) for x in items)}}}")
+            if parts:
+                anns[an] = ", ".join(parts)
+
     def run(self):
         for path in walk(self.root, (".java", ".kt")):
             self.parse_file(path)
+        self.load_exact()
         for c in self.classes.values():
             for name, meths in c["methods"].items():
                 for meth in meths:
@@ -1038,14 +2790,47 @@ class SpringAnalyzer:
                            + (f", implements {', '.join(c['supers'][:3])}" if c["supers"] and c["kind"] not in ("repository",) else ""))
         return nid
 
+    MODEL_PKG = re.compile(r"\.(model|models|dto|dtos|entity|entities|domain|vo|request|response|payload)\.")
+
     def calls(self, c, meth):
         src_id = self.mnode(c, meth["name"])
         self.node_meth[src_id] = (c, meth)
         bs, be = meth["body"]
         bm, bsrc = c["m"][bs:be], c["s"][bs:be]
+        exact = self.exact and c["name"] in self.exact["classes"]
+        if exact:
+            # the Java compiler already knows exactly which method every call reaches
+            for call in self.exact["calls"].get((c["name"], meth["name"]), []):
+                targets = []
+                for tname, tm, tinfo in call["to"]:
+                    tc = self.classes.get(tname)
+                    if not tc or tc["kind"] == "entity" or tinfo.get("kind") in ("record", "enum") or "mock" in tname.lower():
+                        continue
+                    fq = next((k for k, v in self.exact["classes"].items() if v is tinfo), "")
+                    if self.MODEL_PKG.search("." + (tinfo.get("file") or "").replace("/", ".")) and \
+                            tc["kind"] not in ("service", "controller", "repository", "client"):
+                        continue   # plain data classes (DTOs, entities): their getters are not steps
+                    if re.match(r"(get|set|is)[A-Z]", tm) and tc["kind"] not in ("service", "controller", "repository", "client"):
+                        continue
+                    if tm in ("toString", "hashCode", "equals", "builder", "build"):
+                        continue
+                    targets.append((tc, tm))
+                for tc, tm in targets:
+                    tid = self.link(src_id, tc, tm)
+                    if not tid:
+                        continue
+                    if len(targets) > 1:
+                        self.m.edges[(src_id, tid)] = f"1 of {len(targets)}"
+                    self.m.exact_edges.add((src_id, tid))
+                    self.m.exact_calls.setdefault(src_id, []).append(
+                        {"to": tid, "line": call["line"], "col": call["col"], "eline": call["eline"], "ecol": call["ecol"],
+                         "par": call.get("par"), "cond": bool(call.get("cond")), "loop": bool(call.get("loop")),
+                         "defer": False, "how": call.get("kind")})
         for cm in re.finditer(r"(?<![\w.])(?:this\.)?(\w+)\s*\.\s*(\w+)\s*\(", bm):
             var, called = cm.group(1), cm.group(2)
             args = bsrc[cm.end():cm.end() + 400]
+            if exact and not (var in c["fields"] and c["fields"][var] in EXTERNAL_TYPES):
+                continue   # project calls come from the compiler; only library clients (RestTemplate...) are read here
             if var in c["fields"]:
                 typ = c["fields"][var]
                 if typ in EXTERNAL_TYPES:
@@ -1056,6 +2841,8 @@ class SpringAnalyzer:
                     self.link(src_id, target, called)
             elif re.match(r"[A-Z]", var) and var in self.classes and self.classes[var]["kind"] not in ("entity",):
                 self.link(src_id, self.classes[var], called)
+        if exact:
+            return
         own = set(c["methods"])
         for cm in re.finditer(r"(?:(?<![\w.])|this\.|this::)(\w+)\s*(?:\(|(?=[,)]))", bm):
             name = cm.group(1)
@@ -1067,8 +2854,7 @@ class SpringAnalyzer:
 
     def link(self, src_id, target, called):
         if target["kind"] == "client" and "feign" in target:
-            self.feign_node(src_id, target, called)
-            return
+            return self.feign_node(src_id, target, called)
         tid = self.mnode(target, called)
         self.m.edge(src_id, tid)
         if target["kind"] == "repository":
@@ -1085,6 +2871,7 @@ class SpringAnalyzer:
                         file=ent["file"] if ent else None, line=ent["line"] if ent else None)
             op = "read" if re.match(r"(find|get|read|count|exists|query|search|stream|load)", called) else "write"
             self.m.edge(tid, dbid, op)
+        return tid
 
     def feign_node(self, src_id, target, called):
         f = target["feign"]
@@ -1106,6 +2893,7 @@ class SpringAnalyzer:
                     detail=f"Feign client {target['name']} -> {url or f['url'] or '(url from discovery)'}"
                            + (f"  [config: {f['url']}]" if f["url"].startswith("${") else ""))
         self.m.edge(src_id, nid, verb)
+        return nid
 
     def external(self, c, src_id, kind, typ, called, args, bsrc, pos, meth=None):
         arg = first_arg(args)
@@ -1316,8 +3104,25 @@ class GoAnalyzer:
         self.port = None
         self.wrappers = []
         self.node_info = {}
+        self.exact = None
+
+    def load_exact(self):
+        data = go_exact(self.root, self.module)
+        if not data:
+            return
+        funcs = data["funcs"]
+        key_of = {fid: (f["pkg"], f["recv"], f["name"]) for fid, f in funcs.items()}
+        calls = {}
+        for c in data.get("calls") or []:
+            src = key_of.get(c["from"])
+            if not src:
+                continue
+            tos = [key_of[t] for t in c["to"] if t in key_of]
+            calls.setdefault(src, []).append(dict(c, to=tos))
+        self.exact = {"funcs": set(key_of.values()), "calls": calls}
 
     def run(self):
+        self.load_exact()
         for path in walk(self.root, (".go",)):
             if path.endswith("_test.go") or "/mocks/" in path.replace("\\", "/"):
                 continue
@@ -1496,6 +3301,21 @@ class GoAnalyzer:
         bs, be = info["body"]
         bm, bsrc = f["m"][bs:be], f["s"][bs:be]
         rv, rt, pkg = info["recv_var"], info["recv_type"], info["pkg"]
+        key = (pkg, rt, info["name"])
+        if self.exact and key in self.exact["funcs"]:
+            # the Go type checker already knows exactly which function every call reaches
+            for c in self.exact["calls"].get(key, []):
+                targets = [t for t in c["to"] if t in self.funcs and "mock" not in (t[1] + t[2]).lower()]
+                for t in targets:
+                    tid = self.fnode(t)
+                    self.m.edge(src_id, tid, "" if len(targets) == 1 else f"1 of {len(targets)}")
+                    self.m.exact_edges.add((src_id, tid))
+                    self.m.exact_calls.setdefault(src_id, []).append(
+                        {"to": tid, "line": c["line"], "col": c["col"], "eline": c["eline"], "ecol": c["ecol"],
+                         "par": c.get("par"), "cond": bool(c.get("cond")), "loop": bool(c.get("loop")),
+                         "defer": bool(c.get("defer")), "how": "interface" if c["kind"] == "interface" else ""})
+            self.externals(f, bm, bsrc, src_id, info)
+            return
         fields = self.structs.get(rt, {})
         for cm in re.finditer(r"(?<![\w.])(\w+)\.(\w+)\.(\w+)\s*\(", bm):
             v, fld, meth = cm.groups()
@@ -1855,6 +3675,42 @@ class ReactAnalyzer:
         self.base_urls = []
         self.env_reads = []
         self.consts = {}
+        self.aliases = self.read_aliases()
+
+    def read_aliases(self):
+        """Import shortcuts: jsconfig/tsconfig baseUrl and paths, webpack/vite/craco resolve.alias,
+        babel module-resolver. Returns [(prefix, folder)], longest prefix first."""
+        out = []
+        for name in ("jsconfig.json", "tsconfig.json", "tsconfig.app.json", "tsconfig.base.json"):
+            p = os.path.join(self.root, name)
+            if not os.path.isfile(p):
+                continue
+            txt = re.sub(r"(?m)^\s*//.*$|/\*[\s\S]*?\*/", "", read(p) or "")
+            txt = re.sub(r",(\s*[}\]])", r"\1", txt)
+            try:
+                co = json.loads(txt).get("compilerOptions", {})
+            except Exception:
+                continue
+            base = os.path.normpath(os.path.join(self.root, co.get("baseUrl", ".")))
+            if co.get("baseUrl"):
+                out.append(("", base))
+            for k, v in (co.get("paths") or {}).items():
+                if v:
+                    out.append((k.rstrip("*"), os.path.normpath(os.path.join(base, v[0].rstrip("*")))))
+        for name in ("webpack.config.js", "webpack.common.js", "vite.config.js", "vite.config.ts", "craco.config.js",
+                     "config-overrides.js", ".babelrc", "babel.config.js"):
+            p = os.path.join(self.root, name)
+            if not os.path.isfile(p):
+                continue
+            txt = read(p) or ""
+            am = re.search(r"\balias\s*:\s*\{([\s\S]{0,3000}?)\}", txt)
+            if not am:
+                continue
+            for km in re.finditer(r"['\"]?([@~\w$/.-]+)['\"]?\s*:\s*(?:path\.(?:resolve|join)\(\s*__dirname\s*,\s*)?['\"]([^'\"]+)['\"]", am.group(1)):
+                out.append((km.group(1).rstrip("/") + "/", os.path.normpath(os.path.join(self.root, km.group(2)))))
+                out.append((km.group(1), os.path.normpath(os.path.join(self.root, km.group(2)))))
+        out.sort(key=lambda x: -len(x[0]))
+        return out
 
     def run(self):
         for path in walk(self.root, JS_EXTS):
@@ -1862,13 +3718,103 @@ class ReactAnalyzer:
             if re.search(r"\.(test|spec|stories|cy|d)\.[jt]sx?$", low):
                 continue
             self.parse(path)
+        self.exact = ts_exact(self.root, self.module)
+        exact_files = {}
+        if self.exact:
+            for r, F in self.exact["files"].items():
+                exact_files[os.path.normpath(os.path.join(self.root, r))] = F
+            for path, f in self.files.items():
+                F = exact_files.get(os.path.normpath(path))
+                if F:
+                    self.apply_exact_imports(f, F)
         self.resolve_wrappers()
-        for f in self.files.values():
-            self.jsx_routes(f)
-            self.object_routes(f)
+        for path, f in self.files.items():
+            F = exact_files.get(os.path.normpath(path))
+            if F is not None:
+                self.exact_routes(f, F)
+            else:
+                self.jsx_routes(f)
+                self.object_routes(f)
         if self.is_next:
             self.next_routes()
+        if self.exact:
+            self.exact_order(exact_files)
         return self
+
+    def apply_exact_imports(self, f, F):
+        """Imports as the TypeScript parser read them (static, dynamic, lazy, require, re-exports)."""
+        d = os.path.dirname(f["path"])
+        f["exact"] = F
+        f["imp_spec"] = {}
+        for im in F["imports"]:
+            if not im.get("spec"):
+                continue
+            target = self.resolve(d, im["spec"])
+            if not target:
+                continue
+            f["deps"].add(target)
+            if im["local"]:
+                f["imports"][im["local"]] = target
+                f["imp_spec"][im["local"]] = im
+
+    def exact_routes(self, f, F):
+        for r in F["routes"]:
+            p = r["path"]
+            if p is None and not r["index"]:
+                continue
+            p = p or ""
+            if p.startswith("/"):
+                full = join_path(p)
+            else:
+                chain = []
+                for pp in r["parents"]:
+                    chain = [pp] if (pp or "").startswith("/") else chain + [pp]
+                full = join_path(*chain, p)
+            target = self.resolve(os.path.dirname(f["path"]), r["lazy"]) if r.get("lazy") else None
+            comp, wrappers = self.pick_from_names(f, r["comps"])
+            redirect = r.get("redirect") if not comp else None
+            if redirect and not comp:
+                comp = None
+            self.add_route(f, full, comp, r["line"], redirect, target=target, index=r["index"], wrappers=wrappers)
+
+    def pick_from_names(self, f, names):
+        if not names:
+            return None, []
+        return self.pick_comp(f, " ".join("<" + n for n in names))
+
+    def exact_order(self, exact_files):
+        """Call order for pages and modules, from the positions the parser gave for each call."""
+        for path, f in self.files.items():
+            F = f.get("exact")
+            if not F:
+                continue
+            nid = f"{self.module}:mod:{rel(self.proot, path)}"
+            if nid not in self.m.nodes:
+                continue
+            outs = [b for (a, b) in self.m.edges if a == nid]
+            uses = []   # (target file, entry)
+            for c in F["calls"]:
+                uses.append((f["imports"].get(c["local"]), c, c["member"] or c["local"]))
+            for j in F["jsx"]:
+                uses.append((f["imports"].get(j["local"]), dict(j, par=None, effect=False, handler=None), j["local"]))
+            for b in outs:
+                nb = self.m.nodes[b]
+                hit = None
+                if ":mod:" in b:
+                    tfile = os.path.normpath(os.path.join(self.proot, nb["file"])) if nb.get("file") else None
+                    hit = next((c for t, c, _ in uses if t and tfile and os.path.normpath(t) == tfile), None)
+                else:
+                    hm = re.match(r"via (\w+)\(\)", nb.get("hint") or "")
+                    if hm:
+                        hit = next((c for t, c, nm in uses if nm == hm.group(1) or c.get("local") == hm.group(1)), None)
+                if not hit:
+                    continue
+                if ":mod:" in b:
+                    self.m.exact_edges.add((nid, b))
+                self.m.exact_calls.setdefault(nid, []).append(
+                    {"to": b, "line": hit["line"], "col": hit["col"], "eline": hit["eline"], "ecol": hit["ecol"],
+                     "par": hit.get("par"), "cond": bool(hit.get("cond") or hit.get("handler")), "loop": bool(hit.get("loop")),
+                     "defer": False, "how": ("on " + hit["handler"]) if hit.get("handler") else ("effect" if hit.get("effect") else "")})
 
     def parse(self, path):
         src = read(path, 600_000)
@@ -1890,7 +3836,8 @@ class ReactAnalyzer:
                 f["imports"][dm.group(1)] = target
             for nm in re.finditer(r"([\w$]+)(?:\s+as\s+([\w$]+))?", (re.search(r"\{([^}]*)\}", spec) or [None, ""])[1]):
                 f["imports"][nm.group(2) or nm.group(1)] = target
-        for im in re.finditer(r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:React\.)?lazy\(\s*\(\)\s*=>\s*import\(\s*['\"]([^'\"]+)['\"]", s):
+        # const X = lazy(() => import("./X")), Loadable({ loader: () => import(...) }), loadable(...), dynamic(...)
+        for im in re.finditer(r"(?:const|let|var)\s+([\w$]+)\s*=\s*[\w.$]*\(\s*(?:\{[^}]{0,200}?)?(?:\(\s*\)|\w+)\s*=>\s*import\(\s*(?:/\*[\s\S]*?\*/\s*)?['\"]([^'\"]+)['\"]", s):
             target = self.resolve(d, im.group(2))
             if target:
                 f["imports"][im.group(1)] = target
@@ -2049,10 +3996,20 @@ class ReactAnalyzer:
             base = os.path.normpath(os.path.join(d, spec))
         elif spec.startswith(("@/", "~/")):
             base = os.path.join(self.root, "src", spec[2:])
-        elif spec.startswith(("src/", "app/", "components/", "pages/")):
-            base = os.path.join(self.root, spec) if not spec.startswith("src/") else os.path.join(self.root, spec)
         else:
+            # aliases and absolute imports ("containers/Foo" with baseUrl=src); a package name
+            # simply finds no file and stays unresolved
+            cands = [os.path.join(folder, spec[len(pre):]) for pre, folder in self.aliases if spec.startswith(pre) and (pre or True)]
+            cands += [os.path.join(self.root, "src", spec), os.path.join(self.root, spec)]
+            for base in cands:
+                hit = self._file_for(base)
+                if hit:
+                    return hit
             return None
+        return self._file_for(base)
+
+    @staticmethod
+    def _file_for(base):
         for ext in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"):
             p = base + ext
             if os.path.isfile(p):
@@ -2086,14 +4043,23 @@ class ReactAnalyzer:
             pm = re.search(r"\bpath\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|\{\s*[\"'`]([^\"'`]*)[\"'`]\s*\})", tag)
             path = next((g for g in pm.groups() if g is not None), None) if pm else None
             index = bool(re.search(r"\bindex\b(?!\s*=\s*\{\s*false)", tag))
-            comp = re.search(r"element\s*=\s*\{\s*<\s*([A-Z][\w.]*)", tag) or \
-                re.search(r"(?:component|Component)\s*=\s*\{\s*([A-Z][\w.]*)", tag)
+            comp_name, wrappers = None, []
+            am = re.search(r"\b(element|component|Component|render|children)\s*=\s*\{", m[pos:i + 1])
+            if am:
+                o = pos + am.end() - 1
+                comp_name, wrappers = self.pick_comp(f, s[o + 1:match_close(m, o)])
+            if not comp_name and not selfclose:
+                # React Router v5 style: <Route path="/x"><Page /></Route>
+                nxt = re.search(r"<\s*/?\s*Route\b", m[i + 1:])
+                inner = s[i + 1:i + 1 + (nxt.start() if nxt else 600)]
+                comp_name, wrappers = self.pick_comp(f, inner)
+            comp = re.match(r"(.*)", comp_name) if comp_name else None
             parents = [p for p in stack if p]
             if path is not None or index:
                 full = join_path(*parents, path or "") if not (path or "").startswith("/") else join_path(path)
                 redirect = re.search(r"<Navigate\b[^>]*\bto\s*=\s*[{\"']+\s*[\"'`]?([^\"'`}]+)", tag)
                 self.add_route(f, full, comp.group(1) if comp else None, f["L"].at(pos),
-                               redirect.group(1) if redirect else None, index=index)
+                               redirect.group(1) if redirect else None, index=index, wrappers=wrappers)
             if not selfclose:
                 stack.append(path if path and not path.startswith("/") else (path or ""))
                 if path and path.startswith("/"):
@@ -2111,8 +4077,22 @@ class ReactAnalyzer:
             lit = literal(s, x.end(), 0)
             if lit is not None:
                 events.append((x.start(), ("path", lit)))
-        for x in re.finditer(r"\belement\s*:\s*<\s*([A-Z][\w.]*)|\b(?:Component|component)\s*:\s*([A-Z][\w.]*)", m):
-            events.append((x.start(), ("comp", x.group(1) or x.group(2))))
+        for x in re.finditer(r"\b(?:element|Component|component|render)\s*:\s*", m):
+            j, depth = x.end(), 0
+            while j < len(m) and j < x.end() + 1500:
+                ch = m[j]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    break
+                j += 1
+            name, _w = self.pick_comp(f, s[x.end():j])
+            if name:
+                events.append((x.start(), ("comp", name)))
         for x in re.finditer(r"\blazy\s*:\s*\(\)\s*=>\s*import\(\s*", m):
             lit = literal(s, x.end(), 0)
             if lit:
@@ -2142,7 +4122,39 @@ class ReactAnalyzer:
                 k, v = ev
                 stack[-1].setdefault(k, v)
 
-    def add_route(self, f, path, comp, line, redirect=None, target=None, index=False):
+    WRAPPER_RE = re.compile(r"(Auth|Guard|Protected|Private|Secure|Require|Layout|Suspense|ErrorBoundary|Provider|"
+                            r"Fragment|Route|Switch|Outlet|Navigate|Redirect|Helmet|Wrapper|Permission|Role)", re.I)
+
+    def pick_comp(self, f, text, depth=0):
+        """The page component in an element/render/component value. Skips wrappers such as
+        <RequireAuth>, <Suspense> or withRouter(...) and prefers a component imported from a file."""
+        names = []
+        for mm in re.finditer(r"<\s*([A-Z][\w.]*)|\b\w+\(\s*([A-Z]\w*)\s*[,)]|^\s*([A-Z]\w*)\s*$", text):
+            n = mm.group(1) or mm.group(2) or mm.group(3)
+            if n and n not in names:
+                names.append(n)
+        if not names:
+            # render={renderBrowse} / render={this.renderBrowse}: look inside that function
+            rm = re.fullmatch(r"\s*(?:this\.)?([a-z_$][\w$]*)\s*", text)
+            if rm and depth < 2:
+                dm = re.search(r"(?:function\s+%s\s*\(|\b%s\s*(?:=|:)\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>|\b%s\s*\([^)]*\)\s*\{)"
+                               % ((re.escape(rm.group(1)),) * 3), f["s"])
+                if dm:
+                    return self.pick_comp(f, f["s"][dm.end():dm.end() + 1200], depth + 1)
+            return None, []
+        def known(n):
+            b = n.split(".")[0]
+            return b in f["imports"] or re.search(r"(?:function|const|class)\s+%s\b" % re.escape(b), f["s"])
+        cands = [n for n in names if n not in ("Navigate", "Redirect", "Route", "Switch", "Fragment", "React.Fragment",
+                                               "Outlet", "Suspense", "React.Suspense")]
+        plain = [n for n in cands if not self.WRAPPER_RE.search(n)]
+        best = next((n for n in plain if known(n)), None) or (plain[0] if plain else None) or \
+            next((n for n in cands if known(n)), None) or (cands[0] if cands else None)
+        if not best:
+            return None, []
+        return best, [n for n in names if n != best and n not in ("Navigate", "Redirect")][:4]
+
+    def add_route(self, f, path, comp, line, redirect=None, target=None, index=False, wrappers=None):
         if comp in ("Navigate", "Redirect"):
             comp = None
         target = target or (f["imports"].get(comp.split(".")[0]) if comp else None)
@@ -2157,6 +4169,10 @@ class ReactAnalyzer:
             info["Redirects to"] = redirect
         if index:
             info["Index route"] = "yes"
+        if wrappers:
+            info["Wrapped in"] = ", ".join(wrappers)
+        if not comp and not redirect:
+            info["Component"] = "not found in the route: it may render only nested routes or build the page in code projmap can't follow"
         hid = self.page_node(target, comp) if (target or comp) else None
         if hid is None and redirect:
             hid = self.m.node(f"{self.module}:redirect:{path}", f"redirect -> {redirect}", "component",
@@ -2192,6 +4208,7 @@ class ReactAnalyzer:
             dm = re.search(r"export\s+default\s+(?:async\s+)?function|export\s+(?:const|function|async)", f["s"])
             start = dm.start() if dm else 0
             snip = snippet_of(f["src"], start, min(len(f["src"]), start + 900))
+            snip.full = f["src"]  # whole file: the node points at line 1, so call lines count from there
         self.m.node(nid, label or base, kind if kind != "hook" else "component", r,
                     1, group=label or base, module=self.module, snippet=snip, symbol=base,
                     detail={"page": "page component (route target)", "service": "API / data module",
@@ -2573,6 +4590,7 @@ class TerraformAnalyzer:
         for st in self.stacks.values():
             self.entries(st)
         self.env_families()
+        terraform_check(self.proot, self.module, sorted(self.stacks))
         return self
 
     def parse_stack(self, d):
@@ -3945,10 +5963,16 @@ def spring_default_cfg(d):
     return cfg
 
 
-def flow_text(e, nodes):
+def flow_text(e, nodes, seq=None):
     lines = []
+    seq = seq or {}
     for a, b, lbl in e["flow"]["edges"][:25]:
-        lines.append(f"    {nodes[a]['label']} -> {nodes[b]['label']}" + (f" [{lbl}]" if lbl else ""))
+        m = seq.get(a + "\t" + b)
+        how = ""
+        if m:
+            how = f" (step {m['step']}" + (", in parallel" if m["par"] else "") + (", only if a condition holds" if m["cond"] else "") + \
+                  (", in a loop" if m["loop"] else "") + ")"
+        lines.append(f"    {nodes[a]['label']} -> {nodes[b]['label']}" + (f" [{lbl}]" if lbl else "") + how)
     return "\n".join(lines)
 
 
@@ -3975,7 +5999,7 @@ def build_prompt(data):
     out.append("## Entry points and their flows")
     for e in data["entries"][:80]:
         out.append(f"- {e['type']} {e['method']} {e['path']}  (handler {e.get('symbol') or ''}, {e['file']}:{e['line']})")
-        ft = flow_text(e, data["nodes"])
+        ft = flow_text(e, data["nodes"], data.get("seq"))
         if ft:
             out.append(ft)
     out.append("")
@@ -4145,6 +6169,8 @@ def analyze(root):
         "nodes": model.nodes,
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
+        "seq": model.sequence(),
+        "exact": {"report": EXACT["report"], "edges": sorted(a + "\t" + b for a, b in model.exact_edges)},
         "overview": model.overview(),
         "pipelines": pipelines, "docker": docker,
         "env": {"order": envs, "families": families, "facts": env_fact, "ci": ci, "ci_vars": ci_vars,
@@ -4213,6 +6239,24 @@ input[type=search]{min-width:260px}
 .zoom .btn{padding:2px 8px}
 .gfull{position:fixed!important;inset:0;z-index:1000;background:var(--bg,#f6f7f9);overflow:auto!important;max-height:none!important;height:100vh!important;width:100vw!important;margin:0!important;border-radius:0!important}
 .gfull .zoom{position:fixed;top:10px;left:10px}
+.gfull{display:flex}.gfull>svg{margin:auto;flex:none}
+g.sqb rect{fill:var(--node,#fff);stroke:#94a3b8;stroke-width:1}g.sqb text{font:600 11px system-ui,sans-serif;fill:#334155}
+g.sqb.par rect{fill:#ede9fe;stroke:#7c3aed}g.sqb.par text{fill:#5b21b6}
+path.edge.par{stroke:#7c3aed;stroke-dasharray:0}path.edge.cond{stroke-dasharray:6 4}
+svg.focus g.sqb{opacity:.1}svg.focus g.sqb.on{opacity:1}
+.sqt{display:inline-block;min-width:18px;padding:0 5px;border-radius:9px;border:1px solid #94a3b8;font:600 11px system-ui,sans-serif;text-align:center}.sqt.par{background:#ede9fe;border-color:#7c3aed;color:#5b21b6}
+.sq-wrap{padding:12px 16px}.sq-arrow{color:#94a3b8;margin:2px 0 2px 24px}.sq{list-style:none;margin:6px 0 6px 12px;padding:0 0 0 18px;border-left:2px solid #cbd5e1}
+.sq-step{position:relative;margin:10px 0}.sq-n{position:absolute;left:-31px;top:8px;width:22px;height:22px;border-radius:11px;background:#fff;border:2px solid #64748b;font:700 11px system-ui,sans-serif;display:flex;align-items:center;justify-content:center}
+.sq-n.par{border-color:#7c3aed;background:#ede9fe;color:#5b21b6}
+.sq-box{display:inline-block;background:var(--node,#fff);border:1px solid #cbd5e1;border-left:5px solid;border-radius:8px;padding:6px 10px;cursor:pointer;max-width:100%}.sq-box:hover,.sq-box.on{box-shadow:0 0 0 2px var(--accent,#2563eb)}
+.sq-box.hl{opacity:.6;padding:3px 8px}
+.sq-par{border:2px dashed #a78bfa;border-radius:10px;padding:6px 10px;background:#faf5ff}.sq-par-h{font:600 12px system-ui,sans-serif;color:#6d28d9;margin-bottom:6px}
+.sq-lanes{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}.sq-lanes>.sq-item{flex:1 1 220px;min-width:0}
+.sq-item details{margin-left:6px}.sq-item summary{cursor:pointer;color:var(--muted,#64748b);font-size:12px;margin:4px 0}
+.sq-b{display:inline-block;font-size:11px;padding:0 6px;border-radius:8px}.sq-b.c{background:#fef3c7;color:#92400e}.sq-b.l{background:#dcfce7;color:#166534}
+.trust{margin:10px 0;display:grid;gap:4px}.trust>div{padding:6px 10px;border-radius:8px;font-size:13px}.trust .ok,.trustline.ok{background:#ecfdf5;color:#065f46}.trust .warn,.trustline.warn{background:#fffbeb;color:#92400e}
+.trustline{padding:5px 10px;border-radius:8px;font-size:12.5px;margin:6px 0}
+path.edge.guess{stroke-dasharray:2 4;stroke:#d97706}
 .gpan{cursor:grab}.gpan.drag{cursor:grabbing;user-select:none}
 .legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin:8px 0}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
@@ -4302,9 +6346,9 @@ const entriesOfGroup = gid => {
   (GROUP[gid] ? GROUP[gid].members : []).forEach(m => (ENTRIES_BY_NODE[m] || []).forEach(i => s.add(i)));
   return [...s].sort((a, b) => a - b);
 };
-const handlerGroup = e => GROUP_OF[e.handler] || "(unresolved)";
+const handlerGroup = e => GROUP_OF[e.handler] || (e.type === "ROUTE" ? "(page component not found)" : "(handler not found)");
 const MULTI = D.modules.length > 1;
-const gLabel = g => g ? (MULTI && g.module ? `${g.label} · ${g.module}` : g.label) : "(unresolved)";
+const gLabel = g => g ? (MULTI && g.module ? `${g.label} · ${g.module}` : g.label) : "(not found in the code)";
 const entryLabel = e => `${e.method} ${e.path}`;
 
 // ---------- header + tabs ----------
@@ -4328,6 +6372,8 @@ function drawGraph(host, nodes, edges, opts) {
   opts = opts || {};
   host.innerHTML = "";
   if (!nodes.length) { host.innerHTML = `<div class="empty">Nothing to draw.</div>`; return; }
+  const args = [nodes, edges, opts];
+  host._redraw = () => drawGraph(host, ...args);
   nodes = nodes.slice();
   let n0 = nodes.length;
   const idx = new Map(nodes.map((n, i) => [n.id, i]));
@@ -4347,12 +6393,12 @@ function drawGraph(host, nodes, edges, opts) {
   order.reverse();
   const rank = new Array(n0).fill(0);
   order.forEach(u => out[u].forEach(v => { if (!back.has(u + ">" + v)) rank[v] = Math.max(rank[v], rank[u] + 1); }));
-  // a shared end box (called from several depths) gets a copy next to each short caller, so
-  // no caller needs a long line across the diagram; copies are drawn dashed
+  // a shared box (called from several depths) gets a dashed copy next to each short caller, so
+  // no caller needs a long line across the diagram; the full box (with what it calls) stays once
   if (opts.split !== false) {
     const orig = n0;
     for (let v = 0; v < orig; v++) {
-      if (out[v].length || inn[v].length < 2) continue;
+      if (inn[v].length < 2) continue;
       inn[v].filter(u => !back.has(u + ">" + v) && rank[v] - rank[u] > 1).forEach(u => {
         const c = nodes.length;
         nodes.push(Object.assign({}, nodes[v], {_copy: true}));
@@ -4383,19 +6429,32 @@ function drawGraph(host, nodes, edges, opts) {
   for (let r = 0; r < layers.length; r++) layers[r] = layers[r] || [];
   const pos = [];
   layers.forEach(L => L.forEach((v, i) => { pos[v] = i; }));
-  const bary = (v, adj) => adj[v].length ? adj[v].reduce((s, u) => s + pos[u], 0) / adj[v].length : pos[v];
+  // siblings keep the order of the calls in the code (step 1 on top)
+  const stepOf = [];
+  E.forEach(e => { const m = SQ(nodes[e.u].id, nodes[e.v].id); const st = m ? m.step + (m.line || 0) * 1e-6 : 99; (e.chain || [e.u, e.v]).slice(1).forEach(x => { if (stepOf[x] === undefined || st < stepOf[x]) stepOf[x] = st; }); });
+  const bary = (v, adj) => (adj[v].length ? adj[v].reduce((s, u) => s + pos[u], 0) / adj[v].length : pos[v]) + (adj === inn2 ? (stepOf[v] || 0) * 1e-3 : 0);
   for (let it = 0; it < 10; it++) {
     for (let r = 1; r < layers.length; r++) { const k = new Map(layers[r].map(v => [v, bary(v, inn2)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
     for (let r = layers.length - 2; r >= 0; r--) { const k = new Map(layers[r].map(v => [v, bary(v, out2)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
   }
+  // last pass from left to right, so calls from one box are listed top to bottom in code order
+  for (let r = 1; r < layers.length; r++) { const k = new Map(layers[r].map(v => [v, bary(v, inn2)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
   const F1 = "600 13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif", F2 = "11.5px system-ui,-apple-system,Segoe UI,Roboto,sans-serif";
-  const H = 50, VG = 16, DH = 6, HG = 80, PAD = 24;
+  const H = 50, DH = 6, HG = 80, PAD = 24;
+  let VG = 16;
   const W = [], HH = [];
   for (let i = 0; i < total; i++) {
     if (i < n0) { const n = nodes[i]; W[i] = Math.min(340, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)); HH[i] = H; }
     else { W[i] = 0; HH[i] = DH; }
   }
   const colW = layers.map(L => Math.max(40, ...L.map(v => W[v])));
+  // full screen: spread the rows out so the diagram fills the screen's shape, not just its top
+  if (host.classList.contains("gfull")) {
+    const fullW = colW.reduce((a, b) => a + b, 0) + HG * Math.max(0, colW.length - 1) + PAD * 2;
+    const want = fullW * (window.innerHeight - 70) / Math.max(300, window.innerWidth - 20) - PAD * 2 - 30;
+    const colsH = layers.map(L => [L.reduce((s, v) => s + HH[v], 0), Math.max(0, L.length - 1)]);
+    for (let g = 80; g > 16; g -= 2) { if (Math.max(...colsH.map(([h, n]) => h + n * g)) <= want) { VG = g; break; } }
+  }
   const colH = layers.map(L => L.reduce((s, v) => s + HH[v], 0) + Math.max(0, L.length - 1) * VG);
   const maxH = Math.max(...colH);
   const X = [], Y = [];
@@ -4409,6 +6468,7 @@ function drawGraph(host, nodes, edges, opts) {
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" data-w="${width}" data-h="${height}">
     <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
     <rect class="bg" x="0" y="0" width="${width}" height="${height}" fill="transparent"/>`;
+  let badges = "";
   const curve = (x1, y1, x2, y2) => { const dx = Math.max(24, (x2 - x1) / 2); return `C${x1 + dx} ${y1},${x2 - dx} ${y2},${x2} ${y2}`; };
   E.forEach(e => {
     const {u, v} = e; let d, lx, ly;
@@ -4423,9 +6483,16 @@ function drawGraph(host, nodes, edges, opts) {
       const x1 = X[u] + W[u] / 2, y1 = Y[u] + H, x2 = X[v] + W[v] / 2, y2 = Y[v] + H + 2, dy = 40 + Math.abs(x1 - x2) / 6;
       d = `M${x1} ${y1}C${x1} ${y1 + dy},${x2} ${y2 + dy},${x2} ${y2}`; lx = (x1 + x2) / 2; ly = Math.max(y1, y2) + dy * 0.75;
     }
-    svg += `<path class="edge" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
+    const m = nodes[u] && nodes[v] ? SQ(nodes[u].id, nodes[v].id) : null;
+    const guess = nodes[u] && nodes[v] && isGuess(nodes[u].id, nodes[v].id);
+    svg += `<path class="edge${m && m.par ? " par" : ""}${m && m.cond ? " cond" : ""}${guess ? " guess" : ""}" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
+    if (m && e.chain !== null && opts.seq !== false) {
+      const t = sqMark(m), bw = Math.max(18, t.length * 7 + 8), bx = X[v] - bw - 10, by = Y[v] + H / 2 - 9;
+      badges += `<g class="sqb${m.par ? " par" : ""}" data-u="${u}" data-v="${v}"><title>${esc(sqTip(m))}</title><rect x="${bx}" y="${by}" width="${bw}" height="18" rx="9"/><text x="${bx + bw / 2}" y="${by + 13}" text-anchor="middle">${esc(t)}</text></g>`;
+    }
     if (e.l && opts.edgeLabels !== false) svg += `<text class="elbl" data-u="${u}" data-v="${v}" x="${lx}" y="${ly}" text-anchor="middle">${esc(trunc(e.l, 18))}</text>`;
   });
+  svg += badges;
   nodes.forEach((n, i) => {
     const c = kc(n.kind);
     svg += `<g class="node${n.id === opts.selected ? " sel" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
@@ -4441,14 +6508,14 @@ function drawGraph(host, nodes, edges, opts) {
   const s = host.querySelector("svg");
   let scale = 1;
   const apply = () => { s.setAttribute("width", width * scale); s.setAttribute("height", height * scale); };
-  const fitScale = () => Math.min(host.classList.contains("gfull") ? 1.5 : 1, (host.clientWidth - 20) / width, host.classList.contains("gfull") ? (host.clientHeight - 60) / height : 99);
+  const fitScale = () => Math.min(host.classList.contains("gfull") ? 1.6 : 1, (host.clientWidth - 20) / width, host.classList.contains("gfull") ? (host.clientHeight - 60) / height : 99);
   const setFull = on => {
     host.classList.toggle("gfull", on);
     document.body.style.overflow = on ? "hidden" : "";
-    host.querySelector("[data-full]").innerHTML = on ? "Exit full screen" : "&#x26F6; Full screen";
-    scale = on ? Math.max(0.3, fitScale()) : Math.max(0.8, Math.min(1, (host.clientWidth - 20) / width)); apply();
+    host._redraw();  // lays the diagram out again for the new size
   };
-  if (!window._gfullEsc) { window._gfullEsc = true; document.addEventListener("keydown", ev => { if (ev.key === "Escape") document.querySelectorAll(".gfull [data-full]").forEach(b => b.click()); }); }
+  if (!window._gfullEsc) { window._gfullEsc = true; document.addEventListener("keydown", ev => { if (ev.key === "Escape") document.querySelectorAll(".gfull [data-full]").forEach(b => b.click()); });
+    let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => document.querySelectorAll(".gfull").forEach(h => h._redraw && h._redraw()), 150); }); }
   // drag empty space to move around a big diagram
   let drag = null;
   host.onmousedown = ev => { if (ev.target.closest("g.node,.zoom")) return; drag = {x: ev.clientX, y: ev.clientY, l: host.scrollLeft, t: host.scrollTop, moved: false}; };
@@ -4469,7 +6536,7 @@ function drawGraph(host, nodes, edges, opts) {
     nodes.forEach((n, j) => { if (n.id === nodes[i].id) { reach(j, out).forEach(x => keep.add(x)); reach(j, inn).forEach(x => keep.add(x)); } });
     s.classList.add("focus");
     s.querySelectorAll("g.node").forEach(g => g.classList.toggle("on", keep.has(+g.dataset.i)));
-    s.querySelectorAll("path.edge,text.elbl").forEach(p => p.classList.toggle("on", keep.has(+p.dataset.u) && keep.has(+p.dataset.v)));
+    s.querySelectorAll("path.edge,text.elbl,g.sqb").forEach(p => p.classList.toggle("on", keep.has(+p.dataset.u) && keep.has(+p.dataset.v)));
   };
   s.querySelector("rect.bg").onclick = () => { if (host._noclick) { host._noclick = false; return; } clearFocus(); };
   s.querySelectorAll("g.node").forEach(g => {
@@ -4485,13 +6552,13 @@ function drawTree(host, nodes, edges, roots, onClick) {
   edges.forEach(([a, b, l]) => { if (byId.has(a) && byId.has(b)) (kids[a] = kids[a] || []).push([b, l]); });
   const seen = new Set();
   let html = "";
-  const rec = (id, depth, lbl) => {
+  const rec = (id, depth, lbl, m) => {
     const n = byId.get(id);
     if (!n) return;
     const again = seen.has(id);
     seen.add(id);
-    html += `<div class="tr" style="padding-left:${10 + depth * 24}px" data-id="${esc(id)}">${depth ? '<span class="muted">└─</span> ' : ""}<i style="background:${kc(n.kind)}"></i><b>${esc(n.label)}</b>${lbl ? ` <span class="tag">${esc(lbl)}</span>` : ""} <span class="muted small mono">${esc(n.sub || "")}</span>${again ? ' <span class="muted small">(already shown above)</span>' : ""}</div>`;
-    if (!again && depth < 40) (kids[id] || []).forEach(([b, l]) => rec(b, depth + 1, l));
+    html += `<div class="tr" style="padding-left:${10 + depth * 24}px" data-id="${esc(id)}">${depth ? '<span class="muted">└─</span> ' : ""}${m ? `<span class="sqt${m.par ? " par" : ""}" title="${esc(sqTip(m))}">${esc(sqMark(m))}</span> ` : ""}<i style="background:${kc(n.kind)}"></i><b>${esc(n.label)}</b>${lbl ? ` <span class="tag">${esc(lbl)}</span>` : ""} <span class="muted small mono">${esc(n.sub || "")}</span>${again ? ' <span class="muted small">(already shown above)</span>' : ""}</div>`;
+    if (!again && depth < 40) (kids[id] || []).map(([b, l]) => [b, l, SQ(id, b)]).sort((x, y) => (x[2] ? x[2].step : 1e9) - (y[2] ? y[2].step : 1e9)).forEach(([b, l, m]) => rec(b, depth + 1, l, m));
   };
   roots.forEach(r => rec(r, 0, ""));
   nodes.forEach(n => { if (!seen.has(n.id)) rec(n.id, 0, ""); });
@@ -4499,19 +6566,85 @@ function drawTree(host, nodes, edges, roots, onClick) {
   host.querySelectorAll(".tr").forEach(el => { el.onclick = () => { host.querySelectorAll(".tr.on").forEach(x => x.classList.remove("on")); el.classList.add("on"); onClick(byId.get(el.dataset.id)); }; });
 }
 let SHOW_HELPERS = false, FLOW_VIEW = "diagram";
+const SQ = (a, b) => (D.seq || {})[a + "\t" + b];
+const EXACT_EDGES = new Set(((D.exact || {}).edges) || []);
+const EXACT_MODS = new Set((((D.exact || {}).report) || []).filter(r => r.exact).map(r => r.module));
+const CODE_KINDS = new Set(["controller", "service", "repository", "component", "client", "page", "handler", "function", "hook"]);
+// a call between two pieces of code that the compiler did not confirm, in a module the compiler read
+const isGuess = (a, b) => { const na = D.nodes[a], nb = D.nodes[b]; return !!(na && nb && EXACT_MODS.has(na.module) && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind) && !EXACT_EDGES.has(a + "\t" + b) && !/:mod:|__entry/.test(a)); };
+function trustLine(edges) {
+  const code = edges.filter(([a, b]) => { const na = D.nodes[a], nb = D.nodes[b]; return na && nb && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind); });
+  if (!code.length) return "";
+  const mods = new Set(code.map(([a]) => D.nodes[a].module));
+  if (![...mods].some(m => EXACT_MODS.has(m))) return `<div class="trustline warn">⚠ Calls in this flow were found by reading text patterns, not by a compiler (see Overview, "How this was analyzed"). Some may be missing.</div>`;
+  const guesses = code.filter(([a, b]) => isGuess(a, b)).length;
+  return guesses ? `<div class="trustline warn">✓ ${code.length - guesses} of ${code.length} calls confirmed by the compiler. ${guesses} (dotted) were found by reading text and may be incomplete.</div>`
+    : `<div class="trustline ok">✓ Every call in this flow was confirmed by the compiler: this is exactly what the code calls.</div>`;
+}
+const sqMark = m => m ? `${m.defer ? "end" : m.step}${m.par ? "‖" : ""}${m.cond ? "?" : ""}${m.loop ? "↻" : ""}` : "";
+const sqTip = m => !m ? "" : [`Step ${m.step} in the caller's code` + (m.line ? ` (line ${m.line})` : ""),
+  m.par ? "runs at the same time as the other calls with this number" : "", m.cond ? "only runs under a condition (if/else/switch)" : "",
+  m.loop ? "inside a loop: can run many times" : "", m.defer ? "deferred: runs when the function returns" : "",
+  m.exact ? "order confirmed by the compiler" : ""].filter(Boolean).join("; ");
+function drawSeq(host, nodes, edges, roots, helperIds, onClick) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const helpers = new Set(helperIds || []);
+  const kids = {};
+  edges.forEach(([a, b, l]) => { if (byId.has(a) && byId.has(b)) (kids[a] = kids[a] || []).push([b, l]); });
+  const box = (b, m, l) => {
+    const n = byId.get(b), h = helpers.has(b) && !SHOW_HELPERS;
+    return `<div class="sq-box${h ? " hl" : ""}" data-id="${esc(b)}" style="border-left-color:${kc(n.kind)}" title="${esc(sqTip(m))}">
+      <b>${esc(n.label)}</b>${l ? ` <span class="tag">${esc(l)}</span>` : ""}${m && m.cond ? ' <span class="sq-b c">only if…</span>' : ""}${m && m.loop ? ' <span class="sq-b l">↻ in a loop</span>' : ""}${h ? ' <span class="tag">helper</span>' : ""}
+      <div class="muted small mono">${esc(n.sub || "")}${m && m.line ? ` · called at line ${m.line}` : ""}</div></div>`;
+  };
+  const steps = (id, depth, path) => {
+    const list = (kids[id] || []).map(([b, l]) => ({b, l, m: SQ(id, b)}));
+    if (!list.length) return "";
+    list.sort((x, y) => (x.m ? x.m.step : 1e9) - (y.m ? y.m.step : 1e9));
+    const groups = [];
+    list.forEach(c => { const k = c.m ? "s" + c.m.step : "u"; const g = groups.find(g => g.k === k); if (g) g.items.push(c); else groups.push({k, items: [c]}); });
+    return `<ol class="sq">` + groups.map(g => {
+      const par = g.items.length > 1 && g.items.some(c => c.m && c.m.par);
+      const num = g.k === "u" ? "·" : g.items[0].m.step;
+      const inner = c => {
+        const sub = !path.has(c.b) && depth < 12 && !(helpers.has(c.b) && !SHOW_HELPERS) ? steps(c.b, depth + 1, new Set([...path, c.b])) : "";
+        const cnt = (kids[c.b] || []).length;
+        return `<div class="sq-item">${box(c.b, c.m, c.l)}${sub ? `<details><summary>${cnt} call${cnt === 1 ? "" : "s"} inside ${esc(byId.get(c.b).label)}</summary>${sub}</details>` : ""}</div>`;
+      };
+      return `<li class="sq-step${par ? " par" : ""}"><span class="sq-n${par ? " par" : ""}" title="${g.k === "u" ? "Order not found in the code" : "Step " + num}">${num}</span>
+        ${par ? `<div class="sq-par"><div class="sq-par-h">‖ These ${g.items.length} run at the same time</div><div class="sq-lanes">${g.items.map(inner).join("")}</div></div>` : g.items.map(inner).join("")}</li>`;
+    }).join("") + `</ol>`;
+  };
+  if (/:tf:/.test(roots[0] || "")) {
+    host.innerHTML = `<div class="sq-wrap"><div class="note">Terraform has no call order to show: <b>plan/apply</b> creates everything at the same time, except where one block uses another (a reference or <span class="mono">depends_on</span>). Those "must exist first" links are the arrows in the Diagram view.</div></div>`;
+    return;
+  }
+  let root = roots[0], head = "";
+  const seen = new Set();
+  while (byId.get(root) && (kids[root] || []).length === 1 && !SQ(root, kids[root][0][0]) && !seen.has(root)) {
+    seen.add(root); head += box(root, null, "") + '<div class="sq-arrow">↓</div>'; root = kids[root][0][0];
+  }
+  const rn = byId.get(root);
+  host.innerHTML = `<div class="sq-wrap"><div class="note small">Read top to bottom: numbers are the order of the calls in the code. <b>‖</b> marks calls that run at the same time (goroutines, errgroup, Promise.all, CompletableFuture, executors). <span class="sq-b c">only if…</span> runs only under a condition; <span class="sq-b l">↻ in a loop</span> can run many times. Worked out from the code, not from a live run.</div>
+    ${head}${rn ? box(root, null, "") : ""}${rn ? steps(root, 0, new Set([...seen, root])) : ""}</div>`;
+  host.querySelectorAll(".sq-box").forEach(el => { el.onclick = ev => { ev.stopPropagation(); host.querySelectorAll(".sq-box.on").forEach(x => x.classList.remove("on")); el.classList.add("on"); onClick(byId.get(el.dataset.id)); }; });
+}
 function renderFlow(nodes, edges, roots, helperIds, onClick, opts) {
+  window.CUR_HELPERS = new Set(helperIds || []);
   const hidden = SHOW_HELPERS ? new Set() : new Set(helperIds);
   const ns = nodes.filter(n => !hidden.has(n.id));
   const es = edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b));
   const tools = $("#fl-tools");
   const names = helperIds.map(h => (D.nodes[h] || {}).label).filter(Boolean);
-  tools.innerHTML = `<span class="seg"><button class="btn${FLOW_VIEW === "diagram" ? " on" : ""}" data-v="diagram">Diagram</button><button class="btn${FLOW_VIEW === "tree" ? " on" : ""}" data-v="tree">Tree</button></span>
+  tools.innerHTML = `<span class="seg"><button class="btn${FLOW_VIEW === "diagram" ? " on" : ""}" data-v="diagram">Diagram</button><button class="btn${FLOW_VIEW === "tree" ? " on" : ""}" data-v="tree">Tree</button><button class="btn${FLOW_VIEW === "seq" ? " on" : ""}" data-v="seq" title="The order of the calls, and which run at the same time">Sequence</button></span>
     ${helperIds.length ? `<button class="btn" id="fl-help">${SHOW_HELPERS ? "Hide" : "Show"} ${helperIds.length} helper function${helperIds.length === 1 ? "" : "s"}</button>` : ""}
-    <span class="muted small">${FLOW_VIEW === "diagram" ? "Click a box to highlight its path and see where it is coded; click empty space to clear." : "Each line is one step; indentation shows who calls whom. Click a line to see where it is coded."}</span>`;
+    <span class="muted small">${FLOW_VIEW === "diagram" ? "Numbers on the arrows are the call order (‖ same time, ? only if, ↻ loop). Click a box to highlight its path; click empty space to clear." : FLOW_VIEW === "seq" ? "The calls in the order the code makes them. Click a box to see where it is coded." : "Each line is one step; indentation shows who calls whom. Click a line to see where it is coded."}</span>`;
   tools.querySelectorAll("[data-v]").forEach(b => { b.onclick = () => { FLOW_VIEW = b.dataset.v; renderFlow(nodes, edges, roots, helperIds, onClick, opts); }; });
   if ($("#fl-help")) $("#fl-help").onclick = () => { SHOW_HELPERS = !SHOW_HELPERS; renderFlow(nodes, edges, roots, helperIds, onClick, opts); };
   if (FLOW_VIEW === "tree") drawTree($("#fl-diagram"), ns, es, roots, onClick);
+  else if (FLOW_VIEW === "seq") drawSeq($("#fl-diagram"), nodes, edges, roots, helperIds, onClick);
   else drawGraph($("#fl-diagram"), ns, es, Object.assign({onClick}, opts || {}));
+  if ($("#fl-trust")) $("#fl-trust").innerHTML = trustLine(es);
   const note = $("#fl-hidden");
   if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They are small functions next to their caller, shared utility code (util, common, logging…) or functions called from many places, and none of them leads to a database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
   return {nodes: ns, edges: es};
@@ -4538,7 +6671,12 @@ const entryLinks = list => list.length ? `<div class="links">${list.slice(0, 60)
 function showNode(id) {
   const n = D.nodes[id];
   if (!n) return;
-  const calls = (OUT[id] || []).map(([b, l]) => `<a onclick="showNode('${esc(b)}')">${esc(D.nodes[b].label)}${l ? ` <span class="tag">${esc(l)}</span>` : ""}</a>`).join("");
+  const H = ($("#t-flows") && $("#t-flows").offsetParent && window.CUR_HELPERS) || new Set();
+  const hiddenNow = b => H.has(b) && !SHOW_HELPERS;
+  const outs = OUT[id] || [];
+  const nHidden = outs.filter(([b]) => hiddenNow(b)).length;
+  const calls = outs.map(([b, l]) => `<a onclick="showNode('${esc(b)}')">${esc(D.nodes[b].label)}${l ? ` <span class="tag">${esc(l)}</span>` : ""}${H.has(b) ? ` <span class="tag" title="Small helper or shared utility: hidden in the diagram unless you click Show helper functions">helper${hiddenNow(b) ? ", hidden" : ""}</span>` : ""}</a>`).join("")
+    + (nHidden ? `<div class="muted small">${outs.length - nHidden} shown in the diagram, ${nHidden} hidden as helpers.</div>` : "");
   const callers = (IN[id] || []).map(([a]) => `<a onclick="showNode('${esc(a)}')">${esc(D.nodes[a].label)}</a>`).join("");
   const g = GROUP_OF[id];
   openDrawer(`
@@ -4591,7 +6729,10 @@ function renderOverview() {
       <p class="muted small" style="margin:0 0 6px">Commands you type in a terminal at the project folder. <b>What it does</b> is a plain-words explanation, <b>Runs</b> is the real command behind the shortcut, <b>Defined in</b> is the file and line where you find it.</p>
       <table><thead><tr><th>Command</th><th style="min-width:260px">What it does</th><th style="min-width:280px">Runs</th><th>Defined in</th></tr></thead><tbody>
       ${m.commands.map(c => `<tr><td class="mono small" style="white-space:nowrap">${esc(c.cmd)}</td><td class="small">${esc(c.what)}</td><td class="v">${esc(c.runs || "–")}</td><td class="mono small" style="white-space:nowrap">${esc(c.source)}</td></tr>`).join("")}</tbody></table></div></details>`).join("");
-  el.innerHTML = `<div class="grid">${mods}</div>${cmds}
+  const rep = (D.exact || {}).report || [];
+  const trust = rep.length ? `<div class="trust">${rep.map(r => `<div class="${r.exact ? "ok" : "warn"}"><b>${r.exact ? "✓ Exact" : "⚠ Patterns only"}</b>${MULTI ? " · " + esc(r.module) : ""} · ${esc(r.ecosystem)}: ${esc(r.detail)}</div>`).join("")}
+    <div class="muted small">Exact means the ecosystem's own compiler or parser read the code, the same way the build does, so the calls and routes shown are the ones in the code. Patterns only means projmap read the text; dotted lines in a flow are guesses that may be incomplete.</div></div>` : "";
+  el.innerHTML = `<div class="grid">${mods}</div>${trust}${cmds}
     ${(D.pipelines || []).map(p => `<div class="note">Pipeline <span class="mono">${esc(p.files[0])}</span>: ${p.stages.length} stages (${esc(p.stages.map(x => x.name).join(" › "))}), ${p.jobs.length} jobs in this repo${p.includes.some(i => i.type !== "local") ? ", more from " + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) : ""}. <a onclick="show('pipeline')" style="color:var(--accent);cursor:pointer">Open the Pipeline tab</a></div>`).join("")}
     ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
     <h2>Architecture</h2>
@@ -4653,7 +6794,7 @@ let FLOW_STATE = {};
 function renderFlowsShell() {
   $("#t-flows").innerHTML = `<div class="split">
     <div><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
-    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
+    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div id="fl-trust"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
   $("#fl-q").oninput = renderFlowList;
   renderFlowList();
 }
@@ -4703,7 +6844,7 @@ function openFlow(i, keepTrail) {
   $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
       e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
   $("#fl-mm").onclick = ev => { const v = currentFlow(); copy(mermaid(v.nodes, v.edges), ev.target); };
-  $("#fl-tx").onclick = ev => { const v = currentFlow(); copy(entryLabel(e) + "\n" + v.edges.map(([a, b, l]) => `  ${v.nodes.find(n => n.id === a).label} -> ${v.nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}`).join("\n"), ev.target); };
+  $("#fl-tx").onclick = ev => { const v = currentFlow(); copy(entryLabel(e) + "\n" + v.edges.map(([a, b, l]) => `  ${v.nodes.find(n => n.id === a).label} -> ${v.nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}${SQ(a, b) ? " (step " + sqMark(SQ(a, b)) + ")" : ""}`).join("\n"), ev.target); };
   window.currentFlow = () => { const hidden = SHOW_HELPERS ? new Set() : new Set(e.flow.helpers || []); return {nodes: nodes.filter(n => !hidden.has(n.id)), edges: edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b))}; };
 }
 window.openFlow = openFlow;
@@ -4756,7 +6897,7 @@ function mermaid(nodes, edges) {
   const id = new Map(nodes.map((n, i) => [n.id, "n" + i]));
   const q = s => String(s).replace(/"/g, "'");
   return "flowchart LR\n" + nodes.map(n => `  ${id.get(n.id)}["${q(n.label)}<br/><small>${q(n.sub || "")}</small>"]`).join("\n") + "\n" +
-    edges.filter(([a, b]) => id.has(a) && id.has(b)).map(([a, b, l]) => `  ${id.get(a)} -->${l ? "|" + q(l) + "|" : ""} ${id.get(b)}`).join("\n");
+    edges.filter(([a, b]) => id.has(a) && id.has(b)).map(([a, b, l]) => { const t = [sqMark(SQ(a, b)), l].filter(Boolean).join(" "); return `  ${id.get(a)} -->${t ? "|" + q(t) + "|" : ""} ${id.get(b)}`; }).join("\n");
 }
 
 // ---------- environments ----------
@@ -4952,7 +7093,10 @@ def main():
     ap.add_argument("--json", help="also write the raw data as JSON")
     ap.add_argument("--open", action="store_true", help="open the page in your browser when done")
     ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--no-exact", action="store_true",
+                    help="don't use the installed compilers/parsers (go, java, typescript, terraform); read text patterns only")
     args = ap.parse_args()
+    EXACT["enabled"] = not args.no_exact
     if args.no_color:
         USE_COLOR = False
     if os.name == "nt":

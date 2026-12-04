@@ -12,6 +12,9 @@ project always gives the same result.
 
 - Python 3.8 or later (standard library only, nothing to install)
 - Any modern browser to open the report (it works offline)
+- For **exact mode** (recommended), the tools you already use to build the project: Go for Go
+  projects, a JDK for Spring Boot, Node.js plus the project's `node_modules` (or VS Code) for React.
+  Without them projmap still works, by reading text patterns, and says so in the report.
 
 ## Usage
 
@@ -21,6 +24,7 @@ python projmap.py path/to/project      # scan another folder
 python projmap.py . -o map.html        # choose the output file
 python projmap.py . --json map.json    # also write the raw data as JSON
 python projmap.py . --open             # open the report when done
+python projmap.py . --no-exact         # don't use go/javac/typescript; read text patterns only
 ```
 
 The terminal shows each step as it runs. The report is written as `projmap-<project>.html`
@@ -28,6 +32,45 @@ unless you pass `-o`.
 
 A folder that holds several projects (for example a backend, a frontend and an `infra/` folder)
 is scanned in one run, and all of them appear in the same report.
+
+## Exact mode: the compiler reads the code
+
+When the ecosystem's own tools are installed, projmap asks them to read the code instead of
+matching text patterns. They read it the same way the build does, so the calls and routes in the
+report are the ones in the code, not guesses:
+
+| Ecosystem | Tool used | What becomes exact |
+|---|---|---|
+| Go | the Go type checker (`go/types`, part of Go) | which function every call reaches, including calls through interfaces (all implementations are listed); goroutines, `errgroup`, `defer`, conditions and loops |
+| Spring Boot | the Java compiler (`javac`, part of every JDK) | which method every call reaches (interfaces resolved to their implementations, repositories, Feign clients); endpoint paths built from constants (`@GetMapping(Paths.ITEMS)`); `CompletableFuture`, executors, `@Async`, conditions and loops |
+| React | the TypeScript parser (from the project's `node_modules`, a global install or VS Code; reads `.js` and `.jsx` too) | every `<Route>` and route object with the page it renders, however it is written (`element`, `component`, `render`, children, wrappers, `lazy`/`Loadable`); imports through aliases; calls with `Promise.all`, effects and event handlers |
+| Terraform | projmap's full HCL reader, plus `terraform validate` when Terraform is installed and the stack was initialised | every reference and `depends_on`, which is all Terraform uses to order its work |
+
+**It only reads.** Nothing is built into the project, started, deployed or downloaded:
+
+- Go uses only modules already on the machine (`GOPROXY=off`, `GOTOOLCHAIN=local`).
+- Gradle and Maven run `--offline`/`-o`, only to list the classpath. Gradle may leave its usual
+  `.gradle/` cache folder in the project, the same one your IDE creates.
+- `terraform validate` never reads state or contacts the cloud. `plan`, `apply` and `graph` are
+  never run.
+
+**The report shows how far to trust each part:**
+
+- **Overview, "How this was analyzed":** one line per project, either "✓ Exact" with the tool
+  used, or "⚠ Patterns only" with the reason (for example, Go not installed).
+- **Each flow has a banner:** "Every call in this flow was confirmed by the compiler", or how many
+  were not. Calls the compiler did not confirm are drawn as dotted orange lines.
+
+Run with `--no-exact` to read text patterns only.
+
+**Still not knowable without running the app:**
+
+- the real value of a URL that comes from configuration (the Environments tab shows the
+  configured value per environment)
+- which implementation Spring injects when there are several and no `@Primary`/`@Qualifier`
+  (every candidate is shown as "1 of N")
+- code generated at build time
+- reflection
 
 ## What the report shows
 
@@ -58,19 +101,42 @@ is scanned in one run, and all of them appear in the same report.
   functions next to their caller (`toDto()`), shared utility code (packages,
   modules or classes named util, helpers, common, logging…) and functions called from many places.
   "Show helper functions" brings them back.
-- **Shared end boxes are repeated:** when the same box (an HTTP call, a utility function) is
-  called from different depths, it is drawn next to each caller with a dashed border instead of
-  one box with long lines across the whole diagram.
+  In the side panel, the Calls list still shows every call and tags the hidden ones
+  "helper, hidden".
+- **Shared boxes are repeated:** when the same box (an HTTP call, a utility, a shared component)
+  is called from different depths, a dashed copy is drawn next to each caller instead of long
+  lines across the whole diagram. The solid box, with everything it calls, appears once.
 - **Focus:** clicking a box highlights only its path (what leads to it and what it reaches) and
   fades the rest. Click empty space to clear.
 - **Full screen:** the "Full screen" button above every diagram opens it over the whole window
-  (Esc closes it). Drag empty space to move around; + / − / fit zoom.
+  (Esc closes it) and spreads the diagram out to fill the screen. Drag empty space to move around; + / − / fit zoom.
 - **Request builders:** when a helper like `BuildRequest(method, url)` sends the HTTP call, the
   method and URL come from each caller, so every client function shows its own call
   (`HTTP GET {BaseURL}/accounts`) instead of one shared box.
 
 The **Flow size** column on Entry points counts the boxes in each flow, for example
 "23 + 8 helpers".
+
+### Call order and parallel calls
+
+Every flow shows **the order of the calls**, worked out from the code (not from a live run):
+
+- **Numbers on the arrows** (Diagram and Tree): `1`, `2`, `3`… is the order in which a function
+  makes its calls. Boxes called from the same function are listed top to bottom in that order.
+  Gaps in the numbers are hidden helper functions.
+- **`‖` and purple arrows: run at the same time.** Detected for goroutines (`go func`, `go f()`
+  waited for with `wg.Wait()`), `errgroup.Go`, `Promise.all` / `allSettled` / `race`,
+  `CompletableFuture.supplyAsync` / `runAsync`, executors and `Mono.zip` / `Flux.merge`.
+  Calls that run together share one number.
+- **`?` and dashed arrows: only if.** The call sits inside `if` / `else` / `switch` / `catch`, so
+  it doesn't always happen.
+- **`↻`: in a loop** (`for`, `while`, `forEach`, `map`), so it can run many times.
+- **Sequence view:** the third button next to Diagram and Tree. It lists the calls top to bottom,
+  numbered, with "called at line N", draws calls that run at the same time side by side in a
+  purple box, and lets you open each call to see the steps inside it.
+
+Terraform has no call order: plan/apply creates everything at the same time except where one
+block uses another, which the Diagram already shows.
 
 Each flow can be copied as a Mermaid diagram, which GitLab and GitHub render in Markdown.
 
@@ -93,7 +159,7 @@ the file and line where it is defined:
 | Stack | Entry points | Flow tracing |
 | --- | --- | --- |
 | Spring Boot (Java, Kotlin) | `@GetMapping` and the other mapping annotations, class-level `@RequestMapping`, `@KafkaListener`, `@RabbitListener`, `@JmsListener`, `@Scheduled` | Injected fields (constructor or field injection), interface to implementation, JPA repositories to tables, Feign clients, `RestTemplate`/`WebClient`, `KafkaTemplate`, `JdbcTemplate` |
-| React | React Router (`<Route>` and `createBrowserRouter`), Next.js `pages/` and `app/` routes and API routes | Page to the components it renders, hooks and API modules, then to `fetch`/`axios` calls with their URLs |
+| React | React Router v5 and v6 (`<Route>` with `element`, `component`, `render` or child components; `createBrowserRouter`; wrappers like `<RequireAuth>` are skipped to find the real page; `lazy`/`Loadable` imports; import aliases from jsconfig/tsconfig `baseUrl`/`paths`, webpack/vite/craco `alias`), Next.js `pages/` and `app/` routes and API routes | Page to the components it renders, hooks and API modules, then to `fetch`/`axios` calls with their URLs |
 | Go | gin, echo, chi, gorilla/mux, fiber and `net/http` (including Go 1.22 `"GET /path"` patterns), route groups and mounted routers | Handler to service to repository through struct fields and interfaces, SQL tables, GORM models, outbound HTTP, Kafka topics |
 | Terraform | Root stacks (where you run plan/apply), reusable modules, API Gateway routes, load balancer path rules | Module calls and their inputs, references between resources, local modules and registry modules |
 
@@ -114,9 +180,10 @@ settings (webpack, vite and similar), Makefiles, Gradle `bootRun` settings and M
 
 ## Limits
 
-- It reads code statically. Calls wired at runtime (reflection, generated clients, dynamic
-  dependency injection, WebFlux router functions) may not appear in a flow. The page says so
-  when a flow stops at the handler.
+- It reads code, it does not run it. In exact mode the compiler resolves every call in the
+  project's own code; calls wired at runtime (reflection, generated clients, WebFlux router
+  functions) may still not appear in a flow. Without exact mode some calls may be missing; the
+  report says which mode was used.
 - A URL built from a variable shows the variable name, not its runtime value.
 - GraphQL and gRPC services are not listed as entry points yet.
 - Jobs that come from CI/CD components, remote includes or other projects are not in the
