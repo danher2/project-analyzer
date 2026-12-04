@@ -8,7 +8,7 @@ and writes ONE offline HTML page with:
   Overview      what the project is, stack, ports, every command explained ("How to run it"),
                 and a clickable architecture diagram
   Endpoints     every REST endpoint / UI route / Kafka listener / scheduled job
-  Flows         one diagram per endpoint: controller -> service -> repository -> DB / HTTP / Kafka;
+  Flows         one diagram (or tree) per endpoint: controller -> service -> repository -> DB / HTTP / Kafka;
                 for Terraform: root stack -> module calls -> module code -> resources (click to drill down)
   Environments  every environment (review, test, prod, ...) side by side: URLs, context
                 paths, ports, env vars, deploy URLs from .gitlab-ci.yml (secrets hidden)
@@ -36,7 +36,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.2"
+VERSION = "1.4"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -347,7 +347,42 @@ class Model:
                             queue.append(nxt)
                 nodes = list(seen)
                 edges = [x for x in edges if x[0] in seen and x[1] in seen]
-            e["flow"] = {"nodes": nodes, "edges": edges}
+            e["flow"] = {"nodes": nodes, "edges": edges, "helpers": self.helpers(start, nodes, edges)}
+
+    IMPORTANT = {"db", "http", "queue", "repository", "client", "page", "entity"}
+
+    def helpers(self, start, nodes, edges):
+        """Small helper functions in a flow: same class/package as their caller and they lead to
+        nothing important (no service in another class, database, HTTP, queue). Hidden by default."""
+        if not nodes or ":tf:" in (start or ""):
+            return []
+        kids, parents = {}, {}
+        for a, b, _ in edges:
+            kids.setdefault(a, []).append(b)
+            parents.setdefault(b, []).append(a)
+        memo = {}
+
+        def important(n, stack=()):
+            if n in memo:
+                return memo[n]
+            if n in stack:
+                return False
+            node = self.nodes[n]
+            imp = node["kind"] in self.IMPORTANT or any(
+                important(k, stack + (n,)) or self.nodes[k]["group"] != node["group"] and self.nodes[k]["kind"] in ("service", "controller", "component")
+                for k in kids.get(n, []))
+            memo[n] = imp
+            return imp
+        out = []
+        for n in nodes:
+            if n == start or n not in parents:
+                continue
+            node = self.nodes[n]
+            if node["kind"] in self.IMPORTANT or ":mod:" in n:
+                continue
+            if all(self.nodes[p]["group"] == node["group"] for p in parents[n]) and not important(n):
+                out.append(n)
+        return out
 
     def overview(self):
         """Aggregate method-level nodes into groups (classes, modules, external systems)."""
@@ -1709,6 +1744,73 @@ def js_url(text):
     return re.sub(r"\$\{([^}]*)\}", rep, text)
 
 
+def js_defs(m):
+    """Function definitions in masked JS: (offset, name, params). Covers function declarations,
+    arrow functions, object/class methods and anonymous default exports."""
+    rx = re.compile(
+        r"export\s+default\s+(?:async\s+)?function\s*\*?\s*\(([^)]*)\)"
+        r"|(?:async\s+)?function\s*\*?\s*([\w$]+)\s*\(([^)]*)\)"
+        r"|(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s+)?(?:function\s*\*?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|([\w$]+)\s*=>)"
+        r"|export\s+default\s+(?:async\s+)?(?:\(([^)]*)\)|([\w$]+))\s*=>"
+        r"|(?:^|[,{\s])([\w$]+)\s*:\s*(?:async\s+)?(?:function\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|([\w$]+)\s*=>)"
+        r"|^\s*(?:static\s+)?(?:async\s+)?([\w$]+)\s*\(([^)]*)\)\s*\{", re.M)
+    out = []
+    for dm in rx.finditer(m):
+        g = dm.groups()
+        if g[0] is not None:
+            out.append((dm.start(), "default", g[0]))
+        elif g[1]:
+            out.append((dm.start(), g[1], g[2]))
+        elif g[3]:
+            out.append((dm.start(), g[3], next((x for x in g[4:7] if x is not None), "")))
+        elif g[7] is not None or g[8]:
+            out.append((dm.start(), "default", g[7] if g[7] is not None else g[8]))
+        elif g[9]:
+            out.append((dm.start(), g[9], next((x for x in g[10:13] if x is not None), "")))
+        elif g[13] and g[13] not in ("if", "for", "while", "switch", "catch", "return", "function"):
+            out.append((dm.start(), g[13], g[14]))
+    return out
+
+
+def js_params(params):
+    """(index, name, key): plain params give key None; destructured {a, b} give each key."""
+    out = []
+    for idx, p in enumerate(split_args((params or "") + ")")):
+        p = p.strip()
+        if p.startswith("{"):
+            for k in re.findall(r"([\w$]+)\s*(?:[:=][^,}]*)?(?:,|$|})", p.strip("{} ")):
+                out.append((idx, k, k))
+        else:
+            mm = re.match(r"(?:\.\.\.)?\s*([\w$]+)", p)
+            if mm:
+                out.append((idx, mm.group(1), None))
+    return out
+
+
+def js_expr_to_template(arg, before):
+    """URL argument -> template text with ${...} for variables. A local variable is replaced by
+    the expression it was assigned (const url = `${BASE}${path}`)."""
+    if not arg:
+        return None
+    a = arg.strip()
+    if a[0] in "`'\"":
+        return a[1:-1] if a[-1] == a[0] else a[1:]
+    if re.fullmatch(r"[\w$.]+", a):
+        am = None
+        for am in re.finditer(r"(?:const|let|var)\s+%s\s*=\s*([^;\n]+)" % re.escape(a), before):
+            pass
+        if am:
+            return js_expr_to_template(am.group(1), "")
+        return "${%s}" % a
+    if re.fullmatch(r"[\w$.'\"`/\s+:{}-]+", a) and "+" in a:
+        out = ""
+        for x in a.split("+"):
+            x = x.strip()
+            out += x[1:-1] if x[:1] in "'\"`" else "${%s}" % x
+        return out
+    return None
+
+
 class ReactAnalyzer:
     def __init__(self, root, project_root, module, model, pkg):
         self.root = root
@@ -1721,6 +1823,7 @@ class ReactAnalyzer:
         self.files = {}
         self.base_urls = []
         self.env_reads = []
+        self.consts = {}
 
     def run(self):
         for path in walk(self.root, JS_EXTS):
@@ -1773,36 +1876,37 @@ class ReactAnalyzer:
         f["env_consts"] = {cm.group(1): cm.group(2) for cm in re.finditer(
             r"(?:const|let|var)\s+(\w+)\s*=\s*(?:process\.env|import\.meta\.env)\.(\w+)", s)}
         f["wrappers"] = []
-        defs = [(dm.start(), dm.group(1) or dm.group(3), dm.group(2) if dm.group(1) else (dm.group(4) if dm.group(4) is not None else dm.group(5)))
-                for dm in re.finditer(r"(?:async\s+)?function\s*\*?\s*(\w+)\s*\(([^)]*)\)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*=>", m)]
+        defs = js_defs(m)
         for rx, vg in pats:
             for hm in re.finditer(rx, m):
                 arg = first_arg(s[hm.end():hm.end() + 500])
-                raw = None
-                if not arg or arg[0] not in "`'\"":
-                    if not re.match(r"[\w.]+(\s*\+\s*[\w.'\"`/]+)*$", arg or ""):
-                        continue
-                    raw = "".join(x.strip("'\"`") if x.strip()[:1] in "'\"`" else "${%s}" % x.strip() for x in arg.split("+"))
-                else:
-                    raw = arg[1:-1] if arg[-1] == arg[0] else arg[1:]
+                enclosing = [x for x in defs if x[0] < hm.start()]
+                fstart = enclosing[-1][0] if enclosing else 0
+                raw = js_expr_to_template(arg, s[fstart:hm.start()])
+                if raw is None:
+                    continue
                 if vg:
                     verb = hm.group(vg).upper()
                 else:
                     mm = re.search(r"method\s*:\s*['\"](\w+)", s[hm.end():hm.end() + 400])
                     verb = mm.group(1).upper() if mm else "GET"
-                enclosing = [x for x in defs if x[0] < hm.start()]
                 generic = False
                 if enclosing:
                     _, fname, params = enclosing[-1]
-                    names = [re.match(r"\s*(?:\.\.\.)?\s*(\w+)", x).group(1) for x in (params or "").split(",") if re.match(r"\s*(?:\.\.\.)?\s*\w", x)]
-                    for idx, pn in enumerate(names):
+                    for idx, pn, key in js_params(params):
                         if re.search(r"\$\{\s*%s\s*\}" % re.escape(pn), raw):
-                            f["wrappers"].append({"name": fname, "idx": idx, "param": pn, "verb": verb, "raw": raw,
-                                                  "line": L.at(hm.start())})
+                            f["wrappers"].append({"name": fname, "idx": idx, "param": pn, "key": key, "verb": verb,
+                                                  "raw": raw, "line": L.at(hm.start())})
                             generic = True
                             break
                 url = self.pretty_url(f, raw)
                 f["http"].append((verb, url, L.at(hm.start()), "", generic))
+        f["default_import"] = {dm.group(1): self.resolve(d, dm.group(2)) for dm in re.finditer(
+            r"\bimport\s+([\w$]+)\s*(?:,\s*\{[^}]*\})?\s+from\s+['\"]([^'\"]+)['\"]", s)}
+        for cm in re.finditer(r"(?:const|let|var)\s+(\w+)\s*=\s*(['\"`])([^'\"`\n]*)\2", s):
+            self.consts.setdefault(cm.group(1), cm.group(3))
+        for cm in re.finditer(r"['\"]?(\w+)['\"]?\s*:\s*(['\"`])(/[^'\"`\n]*|https?://[^'\"`\n]*)\2", s):
+            self.consts.setdefault(cm.group(1), cm.group(3))
         for hm in re.finditer(r"\bquery\s*:\s*\(?[\w\s,{}]*\)?\s*=>\s*(?:\(\s*\{\s*url\s*:\s*)?([`'\"])", s):
             q = hm.group(1)
             e = s.find(q, hm.end())
@@ -1825,38 +1929,80 @@ class ReactAnalyzer:
         return url
 
     def resolve_wrappers(self):
-        """Calls like pollingServiceCaller('/api/x') -> concrete HTTP calls in the caller's file."""
+        """Calls like fetchFromApi('/api/x') -> concrete HTTP calls in the caller's file.
+        Handles named, default and object-method helpers, object parameters ({ relativePath }),
+        and paths kept in constants (ENDPOINTS.LIST)."""
         self.resolved_wrappers = set()
         by_file = {p: f["wrappers"] for p, f in self.files.items() if f.get("wrappers")}
         if not by_file:
             return
         for path, f in self.files.items():
             targets = []
-            for name, tgt in f["imports"].items():
-                for w in by_file.get(tgt, []):
-                    if w["name"] == name:
-                        targets.append((name, w, tgt))
-            for w in by_file.get(path, []):
-                targets.append((w["name"], w, path))
-            for name, w, wfile in targets:
-                for cm in re.finditer(r"(?<![\w.])%s\s*\(" % re.escape(name), f["m"]):
+            defaults = {loc: tgt for loc, tgt in f.get("default_import", {}).items() if tgt}
+            imported_files = set(f["imports"].values()) | set(defaults.values())
+            for wfile in imported_files | ({path} if path in by_file else set()):
+                for w in by_file.get(wfile, []):
+                    names = set()
+                    if w["name"] == "default":
+                        names |= {loc for loc, tgt in defaults.items() if tgt == wfile}
+                    else:
+                        names |= {loc for loc, tgt in f["imports"].items() if tgt == wfile and loc == w["name"]}
+                        if wfile == path:
+                            names.add(w["name"])
+                    for n in names:
+                        targets.append((rf"(?<![\w.]){re.escape(n)}\s*\(", n, w, wfile))
+                    if wfile != path and w["name"] != "default":
+                        targets.append((rf"\b[\w$]+\.{re.escape(w['name'])}\s*\(", w["name"], w, wfile))
+            for rx, name, w, wfile in targets:
+                for cm in re.finditer(rx, f["m"]):
                     pre = f["m"][max(0, cm.start() - 20):cm.start()]
-                    if re.search(r"function\s*$", pre):
+                    if re.search(r"(function|async)\s*$", pre) or re.search(r"(?:const|let|var)\s+$", pre):
                         continue
-                    args = split_args(f["s"][cm.end():cm.end() + 600])
+                    args = split_args(f["s"][cm.end():cm.end() + 800])
                     if len(args) <= w["idx"]:
                         continue
                     a = args[w["idx"]].strip()
-                    if not a or a[0] not in "'\"`":
+                    if w.get("key"):
+                        km = re.search(r"\b%s\s*:\s*([^,}]+)" % re.escape(w["key"]), a)
+                        if not km:
+                            continue
+                        a = km.group(1).strip()
+                    lit = self.arg_value(a)
+                    if lit is None:
                         continue
-                    lit = a[1:-1]
                     filled = re.sub(r"\$\{\s*%s\s*\}" % re.escape(w["param"]), lambda _: lit, w["raw"])
                     url = self.pretty_url(self.files[wfile], filled)
                     via = f"{name}() in {rel(self.proot, wfile)}:{w['line']}"
                     f["http"].append((w["verb"], url, f["L"].at(cm.start()), via, False))
-                    self.resolved_wrappers.add((wfile, name))
+                    self.resolved_wrappers.add((wfile, w["name"]))
                     f.setdefault("uses_wrapper", set()).add(wfile)
         self.__dict__.pop("_reach", None)
+
+    def arg_value(self, a):
+        """A call argument as text: literals, templates, constants (ENDPOINTS.X) and their concatenation."""
+        a = a.strip()
+        if not a:
+            return None
+        if a[0] == "`" and a[-1] == "`":
+            return a[1:-1]
+        if a[0] in "'\"" and a[-1] == a[0]:
+            return a[1:-1]
+        parts = [x.strip() for x in a.split("+")]
+        out, known = "", False
+        for p in parts:
+            if p[:1] in "'\"`" and p[-1:] == p[:1]:
+                out += p[1:-1]
+                known = True
+            elif re.fullmatch(r"[\w$.]+", p):
+                key = p.split(".")[-1]
+                if key in self.consts:
+                    out += self.consts[key]
+                    known = True
+                else:
+                    out += "${%s}" % key
+            else:
+                return None
+        return out if known else None
 
     def is_component(self, path):
         f = self.files.get(path)
@@ -4036,6 +4182,9 @@ input[type=search]{min-width:260px}
 .zoom .btn{padding:2px 8px}
 .legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin:8px 0}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+svg.focus g.node{opacity:.16}svg.focus g.node.on{opacity:1}svg.focus path.edge{opacity:.05}svg.focus path.edge.on{opacity:1;stroke:var(--accent);stroke-width:1.8}svg.focus text.elbl{opacity:.1}svg.focus text.elbl.on{opacity:1}
+.seg{display:inline-flex}.seg .btn{border-radius:0}.seg .btn:first-child{border-radius:7px 0 0 7px}.seg .btn:last-child{border-radius:0 7px 7px 0;margin-left:-1px}.btn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.tree{padding:10px 6px;font-size:13px;min-width:max-content}.tr{padding:4px 10px;cursor:pointer;border-radius:6px;white-space:nowrap}.tr:hover{background:var(--soft)}.tr.on{background:var(--hl)}.tr i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
 g.node{cursor:pointer}g.node:hover rect.box{stroke-width:2.2}
 g.node.sel rect.box{stroke-width:3}
 path.edge{fill:none;stroke:var(--muted);stroke-width:1.3;opacity:.7}
@@ -4046,7 +4195,7 @@ aside.on{transform:none}
 aside .x{position:absolute;top:10px;right:12px}
 aside pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;font-size:12px;line-height:1.4;max-height:360px}
 .loc{display:flex;gap:8px;align-items:center;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0;word-break:break-all}
-.kv{display:grid;grid-template-columns:140px 1fr;gap:4px 10px;font-size:13px}.kv div:nth-child(odd){color:var(--muted)}
+.kv{display:grid;grid-template-columns:fit-content(45%) minmax(0,1fr);gap:4px 16px;font-size:13px}.kv>div:nth-child(odd){min-width:110px}.kv>div{min-width:0;overflow-wrap:anywhere}.kv div:nth-child(odd){color:var(--muted)}
 .links a{display:block;color:var(--accent);cursor:pointer;padding:2px 0;text-decoration:none;font-size:13px}.links a:hover{text-decoration:underline}
 .tag{font-size:10.5px;padding:1px 6px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--muted);margin-left:4px}
 details.fam{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:10px}
@@ -4145,6 +4294,7 @@ function drawGraph(host, nodes, edges, opts) {
   opts = opts || {};
   host.innerHTML = "";
   if (!nodes.length) { host.innerHTML = `<div class="empty">Nothing to draw.</div>`; return; }
+  const n0 = nodes.length;
   const idx = new Map(nodes.map((n, i) => [n.id, i]));
   const out = nodes.map(() => []), inn = nodes.map(() => []);
   const E = [];
@@ -4154,51 +4304,75 @@ function drawGraph(host, nodes, edges, opts) {
     if (E.some(x => x.u === u && x.v === v)) return;
     E.push({u, v, l}); out[u].push(v); inn[v].push(u);
   });
-  // back edges via DFS (roots first)
-  const st = new Array(nodes.length).fill(0), back = new Set(), order = [];
+  // back edges via DFS (roots first), then longest-path ranks
+  const st = new Array(n0).fill(0), back = new Set(), order = [];
   const dfs = u => { st[u] = 1; out[u].forEach(v => { if (st[v] === 1) back.add(u + ">" + v); else if (!st[v]) dfs(v); }); st[u] = 2; order.push(u); };
-  nodes.forEach((_, i) => { if (!inn[i].length && !st[i]) dfs(i); });
-  nodes.forEach((_, i) => { if (!st[i]) dfs(i); });
+  for (let i = 0; i < n0; i++) if (!inn[i].length && !st[i]) dfs(i);
+  for (let i = 0; i < n0; i++) if (!st[i]) dfs(i);
   order.reverse();
-  const rank = new Array(nodes.length).fill(0);
+  const rank = new Array(n0).fill(0);
   order.forEach(u => out[u].forEach(v => { if (!back.has(u + ">" + v)) rank[v] = Math.max(rank[v], rank[u] + 1); }));
+  // long edges get a waypoint in every column they cross, so they run in their own lane
+  // between the boxes instead of straight across them
+  let total = n0;
+  const isD = [], out2 = out.map(() => []), inn2 = inn.map(() => []);
+  E.forEach(e => {
+    const {u, v} = e;
+    if (back.has(u + ">" + v) || rank[v] <= rank[u]) { e.chain = null; return; }
+    const chain = [u];
+    for (let r = rank[u] + 1; r < rank[v]; r++) { const d = total++; isD[d] = true; rank[d] = r; out2[d] = []; inn2[d] = []; chain.push(d); }
+    chain.push(v);
+    for (let k = 0; k + 1 < chain.length; k++) { out2[chain[k]].push(chain[k + 1]); inn2[chain[k + 1]].push(chain[k]); }
+    e.chain = chain;
+  });
   const layers = [];
   order.forEach(i => { (layers[rank[i]] = layers[rank[i]] || []).push(i); });
+  for (let d = n0; d < total; d++) (layers[rank[d]] = layers[rank[d]] || []).push(d);
   for (let r = 0; r < layers.length; r++) layers[r] = layers[r] || [];
-  const pos = new Array(nodes.length);
+  const pos = [];
   layers.forEach(L => L.forEach((v, i) => { pos[v] = i; }));
   const bary = (v, adj) => adj[v].length ? adj[v].reduce((s, u) => s + pos[u], 0) / adj[v].length : pos[v];
-  for (let it = 0; it < 8; it++) {
-    for (let r = 1; r < layers.length; r++) { const k = new Map(layers[r].map(v => [v, bary(v, inn)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
-    for (let r = layers.length - 2; r >= 0; r--) { const k = new Map(layers[r].map(v => [v, bary(v, out)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
+  for (let it = 0; it < 10; it++) {
+    for (let r = 1; r < layers.length; r++) { const k = new Map(layers[r].map(v => [v, bary(v, inn2)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
+    for (let r = layers.length - 2; r >= 0; r--) { const k = new Map(layers[r].map(v => [v, bary(v, out2)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
   }
   const F1 = "600 13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif", F2 = "11.5px system-ui,-apple-system,Segoe UI,Roboto,sans-serif";
-  const H = 50, VG = 16, HG = 80, PAD = 24;
-  const W = nodes.map(n => Math.min(300, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)));
-  const colW = layers.map(L => Math.max(0, ...L.map(v => W[v])));
-  const colH = layers.map(L => L.length * (H + VG) - VG);
+  const H = 50, VG = 16, DH = 6, HG = 80, PAD = 24;
+  const W = [], HH = [];
+  for (let i = 0; i < total; i++) {
+    if (i < n0) { const n = nodes[i]; W[i] = Math.min(300, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)); HH[i] = H; }
+    else { W[i] = 0; HH[i] = DH; }
+  }
+  const colW = layers.map(L => Math.max(40, ...L.map(v => W[v])));
+  const colH = layers.map(L => L.reduce((s, v) => s + HH[v], 0) + Math.max(0, L.length - 1) * VG);
   const maxH = Math.max(...colH);
   const X = [], Y = [];
   let x = PAD;
   layers.forEach((L, r) => {
     let y = PAD + (maxH - colH[r]) / 2;
-    L.forEach(v => { X[v] = x + (colW[r] - W[v]) / 2; Y[v] = y; y += H + VG; });
+    L.forEach(v => { X[v] = v < n0 ? x + (colW[r] - W[v]) / 2 : x; Y[v] = y; y += HH[v] + VG; });
     x += colW[r] + HG;
   });
   const width = x - HG + PAD, height = maxH + PAD * 2 + 30;
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" data-w="${width}" data-h="${height}">
-    <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>`;
-  E.forEach((e, k) => {
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+    <rect class="bg" x="0" y="0" width="${width}" height="${height}" fill="transparent"/>`;
+  const curve = (x1, y1, x2, y2) => { const dx = Math.max(24, (x2 - x1) / 2); return `C${x1 + dx} ${y1},${x2 - dx} ${y2},${x2} ${y2}`; };
+  E.forEach(e => {
     const {u, v} = e; let d, lx, ly;
-    if (rank[v] > rank[u]) {
-      const x1 = X[u] + W[u], y1 = Y[u] + H / 2, x2 = X[v] - 2, y2 = Y[v] + H / 2, dx = Math.max(30, (x2 - x1) / 2);
-      d = `M${x1} ${y1}C${x1 + dx} ${y1},${x2 - dx} ${y2},${x2} ${y2}`; lx = (x1 + x2) / 2; ly = (y1 + y2) / 2 - 4;
+    if (e.chain) {
+      const pts = [[X[u] + W[u], Y[u] + H / 2]];
+      e.chain.slice(1, -1).forEach(dm => { pts.push([X[dm], Y[dm] + DH / 2]); pts.push([X[dm] + colW[rank[dm]], Y[dm] + DH / 2]); });
+      pts.push([X[v] - 2, Y[v] + H / 2]);
+      d = `M${pts[0][0]} ${pts[0][1]}`;
+      for (let k = 1; k < pts.length; k++) d += (k % 2 === 1) ? curve(pts[k - 1][0], pts[k - 1][1], pts[k][0], pts[k][1]) : `L${pts[k][0]} ${pts[k][1]}`;
+      lx = (pts[0][0] + pts[1][0]) / 2; ly = (pts[0][1] + pts[1][1]) / 2 - 4;
     } else {
       const x1 = X[u] + W[u] / 2, y1 = Y[u] + H, x2 = X[v] + W[v] / 2, y2 = Y[v] + H + 2, dy = 40 + Math.abs(x1 - x2) / 6;
       d = `M${x1} ${y1}C${x1} ${y1 + dy},${x2} ${y2 + dy},${x2} ${y2}`; lx = (x1 + x2) / 2; ly = Math.max(y1, y2) + dy * 0.75;
     }
     svg += `<path class="edge" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
-    if (e.l && opts.edgeLabels !== false) svg += `<text class="elbl" x="${lx}" y="${ly}" text-anchor="middle">${esc(trunc(e.l, 18))}</text>`;
+    if (e.l && opts.edgeLabels !== false) svg += `<text class="elbl" data-u="${u}" data-v="${v}" x="${lx}" y="${ly}" text-anchor="middle">${esc(trunc(e.l, 18))}</text>`;
   });
   nodes.forEach((n, i) => {
     const c = kc(n.kind);
@@ -4219,12 +4393,59 @@ function drawGraph(host, nodes, edges, opts) {
     scale = z === 0 ? Math.min(1, (host.clientWidth - 20) / width) : Math.max(0.3, Math.min(2.5, scale * z)); apply();
   };
   if (width > host.clientWidth - 20 && host.clientWidth > 200) { scale = Math.max(0.8, (host.clientWidth - 20) / width); apply(); }
+  // focus: clicking a box keeps only its path (what leads to it and what it reaches)
+  const reach = (start, adj) => { const seen = new Set([start]), q = [start]; while (q.length) { const c = q.shift(); adj[c].forEach(n => { if (!seen.has(n)) { seen.add(n); q.push(n); } }); } return seen; };
+  const clearFocus = () => { s.classList.remove("focus"); s.querySelectorAll(".on").forEach(x => x.classList.remove("on")); };
+  const focus = i => {
+    const keep = new Set([...reach(i, out), ...reach(i, inn)]);
+    s.classList.add("focus");
+    s.querySelectorAll("g.node").forEach(g => g.classList.toggle("on", keep.has(+g.dataset.i)));
+    s.querySelectorAll("path.edge,text.elbl").forEach(p => p.classList.toggle("on", keep.has(+p.dataset.u) && keep.has(+p.dataset.v)));
+  };
+  s.querySelector("rect.bg").onclick = clearFocus;
   s.querySelectorAll("g.node").forEach(g => {
     const i = +g.dataset.i;
-    g.onclick = () => { s.querySelectorAll("g.node.sel").forEach(x => x.classList.remove("sel")); g.classList.add("sel"); opts.onClick && opts.onClick(nodes[i]); };
+    g.onclick = () => { s.querySelectorAll("g.node.sel").forEach(x => x.classList.remove("sel")); g.classList.add("sel"); if (opts.focus !== false) focus(i); opts.onClick && opts.onClick(nodes[i]); };
     g.onmouseenter = () => s.querySelectorAll(`path.edge[data-u="${i}"],path.edge[data-v="${i}"]`).forEach(p => p.classList.add("hot"));
     g.onmouseleave = () => s.querySelectorAll("path.edge.hot").forEach(p => p.classList.remove("hot"));
   });
+}
+function drawTree(host, nodes, edges, roots, onClick) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const kids = {};
+  edges.forEach(([a, b, l]) => { if (byId.has(a) && byId.has(b)) (kids[a] = kids[a] || []).push([b, l]); });
+  const seen = new Set();
+  let html = "";
+  const rec = (id, depth, lbl) => {
+    const n = byId.get(id);
+    if (!n) return;
+    const again = seen.has(id);
+    seen.add(id);
+    html += `<div class="tr" style="padding-left:${10 + depth * 24}px" data-id="${esc(id)}">${depth ? '<span class="muted">└─</span> ' : ""}<i style="background:${kc(n.kind)}"></i><b>${esc(n.label)}</b>${lbl ? ` <span class="tag">${esc(lbl)}</span>` : ""} <span class="muted small mono">${esc(n.sub || "")}</span>${again ? ' <span class="muted small">(already shown above)</span>' : ""}</div>`;
+    if (!again && depth < 40) (kids[id] || []).forEach(([b, l]) => rec(b, depth + 1, l));
+  };
+  roots.forEach(r => rec(r, 0, ""));
+  nodes.forEach(n => { if (!seen.has(n.id)) rec(n.id, 0, ""); });
+  host.innerHTML = `<div class="tree">${html}</div>`;
+  host.querySelectorAll(".tr").forEach(el => { el.onclick = () => { host.querySelectorAll(".tr.on").forEach(x => x.classList.remove("on")); el.classList.add("on"); onClick(byId.get(el.dataset.id)); }; });
+}
+let SHOW_HELPERS = false, FLOW_VIEW = "diagram";
+function renderFlow(nodes, edges, roots, helperIds, onClick, opts) {
+  const hidden = SHOW_HELPERS ? new Set() : new Set(helperIds);
+  const ns = nodes.filter(n => !hidden.has(n.id));
+  const es = edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b));
+  const tools = $("#fl-tools");
+  const names = helperIds.map(h => (D.nodes[h] || {}).label).filter(Boolean);
+  tools.innerHTML = `<span class="seg"><button class="btn${FLOW_VIEW === "diagram" ? " on" : ""}" data-v="diagram">Diagram</button><button class="btn${FLOW_VIEW === "tree" ? " on" : ""}" data-v="tree">Tree</button></span>
+    ${helperIds.length ? `<button class="btn" id="fl-help">${SHOW_HELPERS ? "Hide" : "Show"} ${helperIds.length} helper function${helperIds.length === 1 ? "" : "s"}</button>` : ""}
+    <span class="muted small">${FLOW_VIEW === "diagram" ? "Click a box to highlight its path and see where it is coded; click empty space to clear." : "Each line is one step; indentation shows who calls whom. Click a line to see where it is coded."}</span>`;
+  tools.querySelectorAll("[data-v]").forEach(b => { b.onclick = () => { FLOW_VIEW = b.dataset.v; renderFlow(nodes, edges, roots, helperIds, onClick, opts); }; });
+  if ($("#fl-help")) $("#fl-help").onclick = () => { SHOW_HELPERS = !SHOW_HELPERS; renderFlow(nodes, edges, roots, helperIds, onClick, opts); };
+  if (FLOW_VIEW === "tree") drawTree($("#fl-diagram"), ns, es, roots, onClick);
+  else drawGraph($("#fl-diagram"), ns, es, Object.assign({onClick}, opts || {}));
+  const note = $("#fl-hidden");
+  if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They sit in the same class or package as their caller and lead to no database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
+  return {nodes: ns, edges: es};
 }
 function legend(kinds) {
   return `<div class="legend">${[...new Set(kinds)].map(k => `<span><i style="background:${kc(k)}"></i>${esc((KIND[k] || KIND.component).t)}</span>`).join("")}</div>`;
@@ -4363,7 +4584,7 @@ let FLOW_STATE = {};
 function renderFlowsShell() {
   $("#t-flows").innerHTML = `<div class="split">
     <div><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
-    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-info"></div></div></div>`;
+    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
   $("#fl-q").oninput = renderFlowList;
   renderFlowList();
 }
@@ -4403,17 +4624,18 @@ function openFlow(i, keepTrail) {
   const synth = !(e.type === "STACK" || e.type === "MODULE");
   const nodes = (synth ? [{id: "__entry", label: entryLabel(e), kind: "entry", sub: `${e.type} · ${base(e.file)}:${e.line}`, title: `${e.file}:${e.line}`}] : []).concat(flowNodes(e.flow.nodes));
   const edges = (e.handler && synth ? [["__entry", e.handler, ""]] : []).concat(e.flow.edges);
-  drawGraph($("#fl-diagram"), nodes, edges, {selected: synth ? null : e.handler, onClick: n => {
+  const shown = renderFlow(nodes, edges, [synth ? "__entry" : e.handler], e.flow.helpers || [], n => {
     if (n.id === "__entry") return showEntry(i);
     const sub = ENTRY_OF_HANDLER[n.id];
     if (sub !== undefined && sub !== i) return drill(sub);
     showNode(n.id);
-  }});
+  }, {selected: synth ? null : e.handler});
   if (!synth) $("#fl-info").dataset.tf = "1";
   $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
       e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
-  $("#fl-mm").onclick = ev => copy(mermaid(nodes, edges), ev.target);
-  $("#fl-tx").onclick = ev => copy(entryLabel(e) + "\n" + edges.map(([a, b, l]) => `  ${nodes.find(n => n.id === a).label} -> ${nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}`).join("\n"), ev.target);
+  $("#fl-mm").onclick = ev => { const v = currentFlow(); copy(mermaid(v.nodes, v.edges), ev.target); };
+  $("#fl-tx").onclick = ev => { const v = currentFlow(); copy(entryLabel(e) + "\n" + v.edges.map(([a, b, l]) => `  ${v.nodes.find(n => n.id === a).label} -> ${v.nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}`).join("\n"), ev.target); };
+  window.currentFlow = () => { const hidden = SHOW_HELPERS ? new Set() : new Set(e.flow.helpers || []); return {nodes: nodes.filter(n => !hidden.has(n.id)), edges: edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b))}; };
 }
 window.openFlow = openFlow;
 function showEntry(i) {
@@ -4448,10 +4670,16 @@ function openGroup(gid) {
     e.flow.edges.forEach(x => edges.push(x));
   });
   const all = nodes.concat(flowNodes([...ids]));
-  drawGraph($("#fl-diagram"), all, edges, {edgeLabels: list.length < 6, selected: null,
-    onClick: n => n.id.startsWith("__e") ? openFlow(+n.id.slice(3)) : (ENTRY_OF_HANDLER[n.id] !== undefined ? openFlow(ENTRY_OF_HANDLER[n.id]) : showNode(n.id))});
+  const helperCount = {};
+  list.forEach(i => (D.entries[i].flow.helpers || []).forEach(h => { helperCount[h] = (helperCount[h] || 0) + 1; }));
+  const helpers = Object.keys(helperCount).filter(h => list.every(i => !D.entries[i].flow.nodes.includes(h) || (D.entries[i].flow.helpers || []).includes(h)));
+  const roots = nodes.length ? nodes.map(n => n.id) : list.map(i => D.entries[i].handler).filter(Boolean);
+  const shown = renderFlow(all, edges, roots, helpers,
+    n => n.id.startsWith("__e") ? openFlow(+n.id.slice(3)) : (ENTRY_OF_HANDLER[n.id] !== undefined ? openFlow(ENTRY_OF_HANDLER[n.id]) : showNode(n.id)),
+    {edgeLabels: list.length < 6, selected: null});
+  window.currentFlow = () => shown;
   // highlight members of this group
-  $("#fl-diagram").querySelectorAll("g.node").forEach(gn => { const n = all[+gn.dataset.i]; if (g.members.includes(n.id)) gn.classList.add("sel"); });
+  $("#fl-diagram").querySelectorAll("g.node").forEach(gn => { const n = shown.nodes[+gn.dataset.i]; if (n && g.members.includes(n.id)) gn.classList.add("sel"); });
   $("#fl-info").innerHTML = legend(all.map(n => n.kind));
 }
 window.openGroup = openGroup;
@@ -4535,13 +4763,14 @@ function renderPipeline() {
       return `<div class="stage"><h4>${esc(st.name)}${st.env ? `<span class="badge env">${esc(st.env)}</span>` : ""}</h4>
         <div class="muted small">${jobs.length} job${jobs.length === 1 ? "" : "s"} here${st.external ? " · jobs come from an include" : ""}</div>
         ${jobs.map(([j, ji]) => `<div class="job" onclick="showJob(${pi},${ji})"><div class="mono"><b>${esc(j.name)}</b>${j.manual ? '<span class="badge">manual</span>' : ""}</div><div class="muted small">${esc(base(j.file))}:${j.line}${j.needs.length ? " · needs " + esc(j.needs.join(", ")) : ""}</div></div>`).join("")}
-        ${ext.map(n => `<div class="job ext" title="Defined outside this repository"><div class="mono">${esc(n)}</div><div class="small">from include${remote.length ? ": " + esc(remote.map(shortInc).join(", ")) : ""}</div></div>`).join("")}
-        ${!jobs.length && !ext.length && st.external ? `<div class="job ext"><div class="small">Jobs defined in ${esc(remote.map(shortInc).join(", "))}</div></div>` : ""}</div>`;
+        ${ext.map(n => `<div class="job ext" title="Defined outside this repository: click for what is known" onclick="showExtJob(${pi},'${esc(n).replace(/'/g, "\\'")}')"><div class="mono">${esc(n)}</div><div class="small">from include${remote.length ? ": " + esc(remote.map(shortInc).join(", ")) : ""}</div></div>`).join("")}
+        ${!jobs.length && !ext.length && st.external ? `<div class="job ext" onclick="showIncludes(${pi},'${esc(st.name)}')" title="Click for details"><div class="small">Jobs defined in ${esc(remote.map(shortInc).join(", "))}</div></div>` : ""}</div>`;
     }).join(`<div class="arrow">›</div>`);
     const vars = Object.keys(p.variables).length ? `<div class="kv">${Object.entries(p.variables).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : `<p class="muted small">None.</p>`;
     return `<h2>${esc(p.files[0])}${MULTI ? ` <span class="muted small">${esc(p.module)}</span>` : ""}</h2>
       <div class="note small">${p.stages.length} stages run left to right. ${p.jobs.length} job${p.jobs.length === 1 ? " is" : "s are"} defined in this repository (${esc(p.files.join(", "))}).
       ${remote.length ? `The other jobs come from ${remote.length === 1 ? "an include" : remote.length + " includes"} (${esc(remote.map(i => i.type + " " + shortInc(i)).join(", "))}), so their scripts are not in this repo: dashed boxes show what this repo knows about them.` : ""} Click a job for its script, rules, variables and where it is defined.</div>
+      <div class="legend" style="margin:6px 0 2px"><span><i style="background:#2563eb"></i>Solid box: job defined in this repository (click for script, rules, variables)</span><span><i style="background:transparent;border:2px dashed #9333ea;width:8px;height:8px"></i>Dashed box: job defined in an include or CI/CD component, outside this repository (click for what is known about it)</span></div>
       <div class="stages">${cols}</div>
       <h3>Includes</h3><div class="card" style="padding:0;overflow:auto">${inc}</div>
       <h3>Pipeline variables</h3><div class="card">${vars}</div>`;
@@ -4570,6 +4799,40 @@ function showJob(pi, ji) {
     ${j.script.length ? `<h3>Script</h3><pre>${esc(j.script.join("\n"))}</pre>` : `<p class="muted small">No script in this repo (it may come from an included template).</p>`}`);
 }
 window.showJob = showJob;
+function compInfo(i) {
+  const v = i.value.replace(/^\$CI_SERVER_FQDN\//, "").replace(/^\$CI_SERVER_HOST\//, "");
+  const m = v.match(/^(.*)\/([^/@]+)@(.+)$/);
+  if (i.type === "component" && m) return `Component <b>${esc(m[2])}</b>, version <b>${esc(m[3])}</b>, from the GitLab project <span class="mono">${esc(m[1])}</span>. Its jobs are usually in <span class="mono">templates/${esc(m[2])}.yml</span> (or <span class="mono">templates/${esc(m[2])}/template.yml</span>) in that project, at the tag or branch <span class="mono">${esc(m[3])}</span>.`;
+  if (i.type === "project") return `File(s) <span class="mono">${esc(Object.values(i.extra).join(", ") || "?")}</span> from the GitLab project <span class="mono">${esc(i.value)}</span>.`;
+  if (i.type === "remote") return `A YAML file downloaded from <span class="mono">${esc(i.value)}</span>.`;
+  if (i.type === "template") return `GitLab's built-in template <span class="mono">${esc(i.value)}</span>.`;
+  return esc(i.value);
+}
+function includeBlock(p) {
+  const remote = p.includes.filter(i => i.type !== "local");
+  return remote.map(i => `<div class="card" style="margin:8px 0"><div class="small">${compInfo(i)}</div>
+    ${Object.keys(i.inputs).length ? `<h3>Inputs this repo passes to it</h3><div class="kv">${Object.entries(i.inputs).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : ""}
+    <div class="small muted" style="margin-top:6px">Declared in ${esc(i.file)}:${i.line}</div></div>`).join("");
+}
+function showExtJob(pi, name) {
+  const p = D.pipelines[pi], needers = p.external_needs[name] || [];
+  const stages = [...new Set(p.jobs.filter(j => needers.includes(j.name)).map(j => j.stage))];
+  openDrawer(`<div class="small muted">CI job defined outside this repository</div>
+    <h2 style="margin:4px 0 6px" class="mono">${esc(name)}</h2>
+    <div class="note small">This job runs in your pipeline, but its script is not in this repository: it comes from an include (below). This repository only knows its name, because your own jobs list it under <span class="mono">needs</span>. To see what it really does, open the include's source, or open the job's log in any pipeline run in GitLab.</div>
+    <h3>Needed by (jobs in this repo that wait for it)</h3><div class="links">${needers.map(n => { const ji = p.jobs.findIndex(j => j.name === n); return `<a onclick="showJob(${pi},${ji})">${esc(n)}</a>`; }).join("") || '<span class="muted small">None.</span>'}</div>
+    ${stages.length ? `<p class="small">Probably runs in or before stage <b>${esc(stages.join(", "))}</b>.</p>` : ""}
+    <h3>Where it comes from</h3>${includeBlock(p) || '<p class="muted small">No remote include found; it may come from a project setting or a parent pipeline.</p>'}`);
+}
+window.showExtJob = showExtJob;
+function showIncludes(pi, stage) {
+  const p = D.pipelines[pi];
+  openDrawer(`<div class="small muted">Stage with no jobs in this repository</div>
+    <h2 style="margin:4px 0 6px" class="mono">${esc(stage)}</h2>
+    <div class="note small">Your <span class="mono">.gitlab-ci.yml</span> lists this stage, but none of its jobs are defined in this repository. They come from the include below. Open its source, or a pipeline run in GitLab, to see the job names and scripts.</div>
+    <h3>Where the jobs come from</h3>${includeBlock(p)}`);
+}
+window.showIncludes = showIncludes;
 
 // ---------- dependencies ----------
 function renderDeps() {
