@@ -1,0 +1,34 @@
+server:
+  port: 8080
+  servlet:
+    context-path: /orders
+spring:
+  application:
+    name: orders-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orders
+    username: orders
+    password: ${DB_PASSWORD:fake-local-default}
+  kafka:
+    bootstrap-servers: localhost:9092
+app:
+  kafka:
+    topics:
+      order-events: orders.events.local   # comment
+      payments: payments.local
+clients:
+  inventory:
+    url: http://localhost:8081
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+---
+spring:
+  config:
+    activate:
+      on-profile: local
+logging:
+  level:
+    root: DEBUG

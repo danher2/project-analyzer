@@ -1,0 +1,7 @@
+server:
+  port: 8090
+db:
+  dsn: postgres://payments@pg.prod.acme.internal:5432/payments?sslmode=require
+  password: FAKE-example-not-a-secret
+orders:
+  base_url: https://orders.acme.com/orders-api

@@ -1,0 +1,8 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://orders-db.test.acme.internal:5432/orders
+  kafka:
+    bootstrap-servers: kafka.test.acme.internal:9092
+clients:
+  inventory:
+    url: https://inventory.test.acme.internal

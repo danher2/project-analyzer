@@ -1,0 +1,28 @@
+stages: [validate, plan, apply]
+variables:
+  TF_ROOT: envs
+.plan: &plan
+  stage: plan
+  script: terraform plan -out plan.out
+plan_review:
+  <<: *plan
+  variables: { TF_ENV: review }
+apply_review:
+  stage: apply
+  script: terraform apply plan.out
+  environment:
+    name: review
+    url: https://orders.review.acme.internal
+apply_test:
+  stage: apply
+  script: terraform apply plan.out
+  environment:
+    name: test
+    url: https://orders.test.acme.internal
+apply_prod:
+  stage: apply
+  script: terraform apply plan.out
+  when: manual
+  environment:
+    name: production
+    url: https://orders.acme.com

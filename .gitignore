@@ -1,0 +1,18 @@
+# Generated reports
+projmap-*.html
+examples-report.html
+*.projmap.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Keep the example projects' sample env files (they hold fake values only)
+!examples/**/.env
+!examples/**/.env.*

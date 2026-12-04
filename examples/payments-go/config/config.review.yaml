@@ -1,0 +1,6 @@
+server:
+  port: 8090
+db:
+  dsn: postgres://payments@pg.review.acme.internal:5432/payments?sslmode=require
+orders:
+  base_url: https://orders.review.acme.internal/orders

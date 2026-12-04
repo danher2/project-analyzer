@@ -1,0 +1,14 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://orders-db.review.acme.internal:5432/orders
+    password: ${DB_PASSWORD}
+  kafka:
+    bootstrap-servers: kafka.review.acme.internal:9092
+app:
+  kafka:
+    topics:
+      order-events: orders.events.review
+      payments: payments.review
+clients:
+  inventory:
+    url: https://inventory.review.acme.internal

@@ -1,0 +1,3686 @@
+#!/usr/bin/env python3
+"""
+projmap.py - map a project so you understand it before you touch it.
+
+Reads Spring Boot (Java/Kotlin), React (React Router / Next.js), Go and Terraform projects
+and writes ONE offline HTML page with:
+
+  Overview      what the project is, stack, ports, a clickable architecture diagram
+  Endpoints     every REST endpoint / UI route / Kafka listener / scheduled job
+  Flows         one diagram per endpoint: controller -> service -> repository -> DB / HTTP / Kafka;
+                for Terraform: root stack -> module calls -> module code -> resources (click to drill down)
+  Environments  every environment (review, test, prod, ...) side by side: URLs, context
+                paths, ports, env vars, deploy URLs from .gitlab-ci.yml (secrets hidden)
+  Dependencies  declared libraries and versions
+
+No AI and no network: it reads the source and config files with fixed patterns.
+It also writes a ready-made prompt you can give Copilot for a plain-English summary.
+
+Usage:
+  python projmap.py                      # current folder
+  python projmap.py path/to/project
+  python projmap.py . -o map.html --json map.json --open
+
+Standard library only. Python 3.8+.
+"""
+
+import argparse
+import bisect
+import datetime
+import json
+import os
+import re
+import sys
+import webbrowser
+
+VERSION = "1.1"
+
+IGNORE_DIRS = {
+    "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
+    ".vscode", "vendor", ".next", ".nuxt", "coverage", "bin", "obj", ".terraform", "__pycache__",
+    ".cache", ".mvn", ".yarn", "storybook-static", "cypress", ".angular", "tmp", "logs",
+}
+TEST_DIR_RE = re.compile(r"(^|/)(src/test|test|tests|__tests__|__mocks__|mocks?|e2e|testdata|fixtures?)(/|$)")
+ENV_PARENTS = {"envs", "env", "environments", "environment", "live", "stages", "deployments", "deploy",
+               "config", "configs", "overlays", "accounts", "workspaces", "tfvars", "vars", "values"}
+
+
+def is_test_dir(r):
+    """True for unit-test folders; False for env folders like envs/test or config/test."""
+    r = r.replace("\\", "/")
+    m = TEST_DIR_RE.search(r + "/")
+    if not m:
+        return False
+    parts = r.split("/")
+    for i, p in enumerate(parts):
+        if TEST_DIR_RE.fullmatch(p) or p in ("test", "tests") or (p == "src" and parts[i + 1:i + 2] == ["test"]):
+            if p == "test" and i > 0 and parts[i - 1].lower() in ENV_PARENTS:
+                continue
+            return True
+    return False
+
+# --------------------------------------------------------------------------
+# Terminal output
+# --------------------------------------------------------------------------
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code, t):
+    return f"\033[{code}m{t}\033[0m" if USE_COLOR else t
+
+
+def say(t=""):
+    print("   " + t)
+
+
+def phase(n, total, title, why):
+    print()
+    print(_c("1", f">> [{n}/{total}] {title}"))
+    print(_c("2", f"   {why}"))
+
+
+# --------------------------------------------------------------------------
+# File helpers
+# --------------------------------------------------------------------------
+
+def read(path, limit=2_000_000):
+    try:
+        if os.path.getsize(path) > limit:
+            return ""
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def rel(root, path):
+    return os.path.relpath(path, root).replace("\\", "/")
+
+
+def walk(root, exts=None, skip_tests=True):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")
+                       or d in (".gitlab",)]
+        r = rel(root, dirpath)
+        if skip_tests and r != "." and is_test_dir(r):
+            continue
+        for f in filenames:
+            if exts is None or f.endswith(exts):
+                yield os.path.join(dirpath, f)
+
+
+class Lines:
+    """Fast offset -> line number."""
+
+    def __init__(self, text):
+        self.starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
+
+    def at(self, idx):
+        return bisect.bisect_right(self.starts, idx)
+
+
+# --------------------------------------------------------------------------
+# Source preprocessing: strip comments, mask string contents, match braces
+# --------------------------------------------------------------------------
+
+def _string_end(text, i, lang):
+    """i points at a quote; return index just after the string literal."""
+    n = len(text)
+    q = text[i]
+    if lang in ("java", "kt") and text.startswith('"""', i):
+        e = text.find('"""', i + 3)
+        return n if e == -1 else e + 3
+    if q == "`":
+        if lang == "go":
+            e = text.find("`", i + 1)
+            return n if e == -1 else e + 1
+        # JS template literal: allow ${ ... } with nested braces/strings
+        j = i + 1
+        while j < n:
+            c = text[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "`":
+                return j + 1
+            if c == "$" and j + 1 < n and text[j + 1] == "{":
+                depth = 0
+                k = j + 1
+                while k < n:
+                    if text[k] == "{":
+                        depth += 1
+                    elif text[k] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif text[k] in "'\"`":
+                        k = _string_end(text, k, lang) - 1
+                    k += 1
+                j = k + 1
+                continue
+            j += 1
+        return n
+    j = i + 1
+    while j < n and text[j] != q and text[j] != "\n":
+        if text[j] == "\\":
+            j += 1
+        j += 1
+    return j + 1
+
+
+def strip_comments(text, lang):
+    """Blank out // and /* */ comments (keeps offsets and newlines). Strings stay."""
+    out = list(text)
+    i, n = 0, len(text)
+    quotes = "\"'`" if lang in ("js", "go") else "\"'"
+    while i < n:
+        c = text[i]
+        if c in quotes:
+            # in JS, an apostrophe inside JSX text is common; strings never span lines anyway
+            i = _string_end(text, i, lang)
+            continue
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                j = text.find("\n", i)
+                j = n if j == -1 else j
+                for k in range(i, j):
+                    out[k] = " "
+                i = j
+                continue
+            if text[i + 1] == "*":
+                j = text.find("*/", i + 2)
+                j = n if j == -1 else j + 2
+                for k in range(i, j):
+                    if out[k] != "\n":
+                        out[k] = " "
+                i = j
+                continue
+        i += 1
+    return "".join(out)
+
+
+def mask_strings(text, lang):
+    """Replace the inside of string literals with '_' so braces/parens in strings don't count."""
+    out = list(text)
+    i, n = 0, len(text)
+    quotes = "\"'`" if lang in ("js", "go") else "\"'"
+    while i < n:
+        c = text[i]
+        if c in quotes:
+            e = _string_end(text, i, lang)
+            if c == "`" and lang == "js":
+                # keep ${ } expressions visible, mask literal parts
+                j = i + 1
+                depth = 0
+                while j < e - 1:
+                    ch = text[j]
+                    if depth == 0 and ch == "$" and j + 1 < e and text[j + 1] == "{":
+                        depth = 1
+                        j += 2
+                        continue
+                    if depth:
+                        if ch == "{":
+                            depth += 1
+                        elif ch == "}":
+                            depth -= 1
+                    elif ch != "\n":
+                        out[j] = "_"
+                    j += 1
+            else:
+                for k in range(i + 1, max(i + 1, e - 1)):
+                    if out[k] != "\n":
+                        out[k] = "_"
+            i = e
+            continue
+        i += 1
+    return "".join(out)
+
+
+def match_close(masked, i, open_c="{", close_c="}"):
+    """masked[i] == open_c; return index of its matching close (or len)."""
+    depth = 0
+    n = len(masked)
+    while i < n:
+        c = masked[i]
+        if c == open_c:
+            depth += 1
+        elif c == close_c:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def blank_nested(masked, start, end):
+    """Text of masked[start:end] with everything inside nested {...} blanked (top level kept)."""
+    out = list(masked[start:end])
+    depth = 0
+    for k, c in enumerate(out):
+        if c == "{":
+            depth += 1
+            if depth > 1:
+                out[k] = " "
+        elif c == "}":
+            if depth > 1:
+                out[k] = " "
+            depth -= 1
+        elif depth > 1 and c != "\n":
+            out[k] = " "
+    return "".join(out)
+
+
+def literal(src, s, e):
+    """Return the unquoted string literal starting at src[s] (quote char), or None."""
+    if s >= len(src) or src[s] not in "\"'`":
+        return None
+    q = src[s]
+    e2 = src.find(q, s + 1)
+    return src[s + 1:e2] if e2 != -1 else None
+
+
+def join_path(*parts):
+    p = "/".join(x.strip("/") for x in parts if x and x.strip("/"))
+    return "/" + p if p else "/"
+
+
+# --------------------------------------------------------------------------
+# Graph model shared by all analyzers
+# --------------------------------------------------------------------------
+
+class Model:
+    def __init__(self):
+        self.nodes = {}
+        self.edges = {}
+        self.entries = []
+
+    def node(self, nid, label, kind, file=None, line=None, group=None, detail=None, module=None,
+             snippet=None, symbol=None, extra=None, hint=None):
+        n = self.nodes.get(nid)
+        if not n:
+            n = self.nodes[nid] = {"id": nid, "label": label, "kind": kind, "file": file,
+                                   "line": line, "group": group or label, "detail": detail or "",
+                                   "module": module, "snippet": snippet or "", "symbol": symbol or "",
+                                   "extra": extra or [], "hint": hint or ""}
+        else:
+            for k, v in (("file", file), ("line", line), ("detail", detail), ("snippet", snippet),
+                         ("symbol", symbol)):
+                if v and not n.get(k):
+                    n[k] = v
+        return nid
+
+    def edge(self, a, b, label=""):
+        if a == b or a not in self.nodes or b not in self.nodes:
+            return
+        key = (a, b)
+        if key not in self.edges or (label and not self.edges[key]):
+            self.edges[key] = label
+
+    def entry(self, **kw):
+        self.entries.append(kw)
+
+    # ---- derived views ----
+    def flows(self, max_nodes=90, max_depth=12):
+        out_edges = {}
+        for (a, b), lbl in self.edges.items():
+            out_edges.setdefault(a, []).append((b, lbl))
+        for e in self.entries:
+            eid = "entry:%d" % id(e)
+            e["id"] = eid
+            start = e.get("handler")
+            nodes, edges = [], []
+            if start and start in self.nodes:
+                seen = {start: 0}
+                queue = [start]
+                while queue and len(seen) < max_nodes:
+                    cur = queue.pop(0)
+                    if cur != start and ":tf:stack:" in cur:
+                        continue  # a module's internals are its own flow (drill down by clicking it)
+                    for nxt, lbl in out_edges.get(cur, []):
+                        edges.append([cur, nxt, lbl])
+                        if nxt not in seen and seen[cur] < max_depth:
+                            seen[nxt] = seen[cur] + 1
+                            queue.append(nxt)
+                nodes = list(seen)
+                edges = [x for x in edges if x[0] in seen and x[1] in seen]
+            e["flow"] = {"nodes": nodes, "edges": edges}
+
+    def overview(self):
+        """Aggregate method-level nodes into groups (classes, modules, external systems)."""
+        groups = {}
+        node_group = {}
+        for nid, n in self.nodes.items():
+            g = (n.get("module") or "") + "::" + (n.get("group") or n["label"])
+            node_group[nid] = g
+            if g not in groups:
+                groups[g] = {"id": g, "label": n.get("group") or n["label"], "kind": n["kind"],
+                             "file": n.get("file"), "module": n.get("module"), "members": []}
+            groups[g]["members"].append(nid)
+            # the most "upstream" kind wins for display
+        edges = {}
+        for (a, b), lbl in self.edges.items():
+            ga, gb = node_group[a], node_group[b]
+            if ga != gb:
+                edges[(ga, gb)] = edges.get((ga, gb), 0) + 1
+        return {"nodes": list(groups.values()),
+                "edges": [[a, b, n] for (a, b), n in edges.items()]}
+
+
+# --------------------------------------------------------------------------
+# Config parsing: YAML (subset), .properties, .env, JSON, TOML (subset)
+# --------------------------------------------------------------------------
+
+def _yaml_strip_comment(line):
+    out, q = [], None
+    for i, c in enumerate(line):
+        if q:
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+            break
+        out.append(c)
+    return "".join(out).rstrip()
+
+
+def _scalar(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    if v.startswith("&") and " " in v:          # anchor followed by value
+        v = v.split(" ", 1)[1].strip()
+    return v
+
+
+def parse_yaml(text):
+    """Flatten YAML into a list of {dotted.key: value} dicts, one per document.
+    Handles nested maps, lists, block scalars, comments and multi-documents;
+    flow collections are kept as strings. Good enough for config files."""
+    docs, cur = [], {}
+    stack = [(-1, "", "root")]
+    counters = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        i += 1
+        if re.match(r"^---(\s|$)", raw):
+            if cur:
+                docs.append(cur)
+            cur, stack, counters = {}, [(-1, "", "root")], {}
+            continue
+        if raw.strip() in ("...",) or raw.lstrip().startswith("%"):
+            continue
+        line = _yaml_strip_comment(raw.replace("\t", "  "))
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        content = line.strip()
+        is_dash = content == "-" or content.startswith("- ")
+        while len(stack) > 1:
+            ti, tp, tk = stack[-1]
+            if indent < ti or (indent == ti and not (is_dash and tk == "key")):
+                stack.pop()
+            else:
+                break
+        prefix = stack[-1][1]
+        while content == "-" or content.startswith("- "):
+            idx = counters.get(prefix, 0)
+            counters[prefix] = idx + 1
+            prefix = f"{prefix}[{idx}]"
+            stack.append((indent, prefix, "item"))
+            content = content[1:].lstrip()
+            indent += 2
+        if not content:
+            continue
+        m = re.match(r'^("[^"]*"|\'[^\']*\'|[^\s"\'\[\]{},#][^:]*?|<<)\s*:(?:\s+(.*)|$)', content)
+        if m:
+            key = m.group(1).strip().strip("\"'")
+            val = (m.group(2) or "").strip()
+            full = f"{prefix}.{key}" if prefix else key
+            if re.match(r"^[|>][+-]?\d*$", val):
+                block = []
+                while i < len(lines) and (not lines[i].strip() or
+                                          len(lines[i]) - len(lines[i].lstrip(" ")) > indent):
+                    block.append(lines[i].strip())
+                    i += 1
+                cur[full] = ("\n" if val.startswith("|") else " ").join(block).strip()
+                continue
+            if val == "" or re.match(r"^&[\w-]+$", val):
+                stack.append((indent, full, "key"))
+                continue
+            cur[full] = _scalar(val)
+        else:
+            cur[prefix or "_"] = _scalar(content)
+    if cur:
+        docs.append(cur)
+    return docs
+
+
+def parse_properties(text):
+    out, key, buf = {}, None, ""
+    for line in text.splitlines():
+        s = line.strip()
+        if key is not None:
+            buf += s
+            if buf.endswith("\\"):
+                buf = buf[:-1]
+                continue
+            out[key] = buf
+            key = None
+            continue
+        if not s or s[0] in "#!":
+            continue
+        m = re.match(r"^([^=:\s]+)\s*[=:]\s*(.*)$", s)
+        if m:
+            if m.group(2).endswith("\\"):
+                key, buf = m.group(1), m.group(2)[:-1]
+            else:
+                out[m.group(1)] = m.group(2)
+    return out
+
+
+def parse_env(text):
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][\w.-]*)\s*=\s*(.*)$", line)
+        if not m:
+            continue
+        v = m.group(2).strip()
+        if v[:1] in "\"'" and v[-1:] == v[:1] and len(v) > 1:
+            v = v[1:-1]
+        else:
+            v = re.sub(r"\s+#.*$", "", v)
+        out[m.group(1)] = v
+    return out
+
+
+def flatten_json(obj, prefix="", out=None):
+    out = {} if out is None else out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            flatten_json(v, f"{prefix}.{k}" if prefix else str(k), out)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            flatten_json(v, f"{prefix}[{i}]", out)
+    else:
+        out[prefix] = "" if obj is None else str(obj)
+    return out
+
+
+def parse_toml(text):
+    out, section = {}, ""
+    for line in text.splitlines():
+        s = re.sub(r"\s+#.*$", "", line.strip())
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^\[\[?([^\]]+)\]\]?$", s)
+        if m:
+            section = m.group(1).strip()
+            continue
+        m = re.match(r"^([\w.\"-]+)\s*=\s*(.*)$", s)
+        if m:
+            k = m.group(1).strip('"')
+            out[f"{section}.{k}" if section else k] = _scalar(m.group(2))
+    return out
+
+
+ENV_ALIASES = {
+    "local": "local", "dev": "dev", "develop": "dev", "development": "dev", "review": "review",
+    "rev": "review", "test": "test", "tst": "test", "qa": "qa", "sit": "sit", "uat": "uat",
+    "int": "int", "integration": "int", "stage": "stage", "staging": "stage", "stg": "stage",
+    "preprod": "preprod", "pre-prod": "preprod", "perf": "perf", "sandbox": "sandbox",
+    "prod": "prod", "production": "prod", "prd": "prod", "live": "prod", "default": "default",
+}
+ENV_ORDER = ["default", "local", "dev", "review", "int", "test", "qa", "sit", "uat", "stage",
+             "preprod", "perf", "sandbox", "prod"]
+CONFIG_DIRS = {"config", "configs", "conf", "env", "envs", "environments", "environment", "settings",
+               "deploy", "deployment", "deployments", "k8s", "kubernetes", "helm", "charts",
+               "manifests", "overlays", "resources", "openshift", "infra"}
+SECRET_RE = re.compile(r"(pass(word|wd)?|pwd|secret|token|api[-_.]?key|apikey|private[-_.]?key|"
+                       r"credential|client[-_.]?secret|access[-_.]?key|signing|auth[-_.]?key|jwt[-_.]?key)", re.I)
+
+
+def env_of_name(name):
+    return ENV_ALIASES.get(name.strip().lower().split("/")[0].split(",")[0].strip())
+
+
+def detect_env(relpath):
+    """(env, family) for a config file path. env None = not an env-specific file."""
+    parts = relpath.split("/")
+    fname = parts[-1]
+    low = fname.lower()
+    if low == ".env":
+        return "default", "/".join(parts[:-1] + [".env"])
+    m = re.match(r"^\.env\.(.+)$", low)
+    if m:
+        env = ENV_ALIASES.get(m.group(1), m.group(1))
+        return env, "/".join(parts[:-1] + [".env"])
+    stem, _, ext = fname.rpartition(".")
+    stem = stem or fname
+    tokens = re.split(r"[-_.]", stem)
+    env = None
+    for t in tokens[1:]:
+        if t.lower() in ENV_ALIASES:
+            env = ENV_ALIASES[t.lower()]
+            break
+    if env:
+        base = re.sub(r"[-_.](" + "|".join(map(re.escape, ENV_ALIASES)) + r")(?=$|[-_.])", "",
+                      stem, count=1, flags=re.I)
+        fam_ext = "yml" if ext in ("yml", "yaml", "properties") else ext
+        return env, "/".join(parts[:-1] + [f"{base}.{fam_ext}"])
+    # folder-based: config/prod/app.yaml, overlays/review/...
+    for i in range(len(parts) - 2, max(-1, len(parts) - 4), -1):
+        d = parts[i].lower()
+        if d in ENV_ALIASES and (d != "test" or (i > 0 and parts[i - 1].lower() in ENV_PARENTS)):
+            fam = "/".join(parts[:i] + ["*"] + parts[i + 1:])
+            return ENV_ALIASES[d], fam
+    fam_ext = "yml" if ext in ("yml", "yaml", "properties") else ext
+    return "default", "/".join(parts[:-1] + [f"{stem}.{fam_ext}"])
+
+
+def is_config_file(relpath):
+    parts = relpath.lower().split("/")
+    f = parts[-1]
+    if f in ("package.json", "package-lock.json", "tsconfig.json", "jsconfig.json", "composer.json",
+             "angular.json", "renovate.json", ".eslintrc.json", ".prettierrc.json", "nx.json",
+             "lerna.json", "turbo.json", "manifest.json", "openapi.json", "swagger.json",
+             "launch.json", "settings.json", "extensions.json", "app.json", "pnpm-lock.yaml",
+             ".gitlab-ci.yml", ".pre-commit-config.yaml", "mkdocs.yml", ".golangci.yml",
+             ".golangci.yaml", "codecov.yml", ".travis.yml", "dependabot.yml"):
+        return False
+    if re.match(r"^(application|bootstrap)([-_.][\w.-]+)?\.(ya?ml|properties)$", f):
+        return True
+    if re.match(r"^\.env(\..+)?$", f) or f.endswith(".env"):
+        return not f.endswith(".example") and not f.endswith(".sample") and "example" not in f
+    if re.match(r"^(values|config|settings|appsettings)([-_.][\w-]+)?\.(ya?ml|json|toml)$", f):
+        return True
+    if re.match(r"^docker-compose.*\.ya?ml$", f):
+        return True
+    if any(p in CONFIG_DIRS for p in parts[:-1]) and re.search(r"\.(ya?ml|json|toml|properties|conf|env)$", f):
+        return "i18n" not in parts and "locales" not in parts and "public" not in parts
+    return False
+
+
+def load_config(path, relpath):
+    text = read(path, 300_000)
+    low = relpath.lower()
+    try:
+        if low.endswith((".yml", ".yaml")):
+            return parse_yaml(text)
+        if low.endswith(".properties"):
+            return [parse_properties(text)]
+        if low.endswith(".json"):
+            return [flatten_json(json.loads(text))]
+        if low.endswith(".toml"):
+            return [parse_toml(text)]
+        if "/.env" in "/" + low or low.endswith(".env") or low.endswith(".conf"):
+            return [parse_env(text)]
+    except (ValueError, RecursionError):
+        return []
+    return []
+
+
+def mask_value(key, value):
+    v = str(value)
+    if re.search(r"://[^/\s:@]+:[^@\s/]+@", v):
+        v = re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1*****@", v)
+    if SECRET_RE.search(key) and v:
+        m = re.fullmatch(r"\$\{([^:}]+)(:.*)?\}", v.strip())
+        if m:
+            return "${%s:*****}" % m.group(1) if m.group(2) and len(m.group(2)) > 1 else v
+        if re.fullmatch(r"\$[A-Z_][A-Z0-9_]*", v.strip()):
+            return v
+        return "***** (hidden)"
+    return v
+
+
+def classify_value(key, value):
+    """Tag interesting config values: url, host, path, port, topic."""
+    v = str(value).strip()
+    k = key.lower()
+    if re.match(r"^[a-z][\w+.-]*://", v) or v.startswith("jdbc:"):
+        return "url"
+    if re.search(r"(context[-_.]?path|base[-_.]?path|basepath|contextpath)$", k):
+        return "path"
+    if re.search(r"(^|[._-])port$", k) and re.fullmatch(r"\d{2,5}", v):
+        return "port"
+    if re.search(r"(host|hostname|domain|server|servers|endpoint|uri|url|address|bootstrap|broker)",
+                 k) and re.fullmatch(r"[\w-]+(\.[\w-]+)+(:\d+)?(,\s*[\w-]+(\.[\w-]+)+(:\d+)?)*", v):
+        return "host"
+    if re.search(r"(topic|queue|exchange|channel|subject)", k) and v and " " not in v:
+        return "topic"
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}/\d{1,2}", v) or (v.startswith("[") and re.search(r"\d+\.\d+\.\d+\.\d+/\d+", v)):
+        return "cidr"
+    if re.search(r"(^|[._-])region$", k) and re.fullmatch(r"[a-z]{2}(-[a-z]+)+-\d", v):
+        return "region"
+    if re.search(r"(instance_class|instance_type|desired_count|min_size|max_size|replicas|multi_az|node_count|sku|tier|size)$", k) and v:
+        return "sizing"
+    if re.search(r"(^|[._-])(domain|fqdn|hostname|dns_name)$", k) and "." in v:
+        return "host"
+    return ""
+
+
+def snippet_of(src, start, end, max_lines=18, max_chars=1400):
+    """Original source lines [start, end) for the code preview, trimmed."""
+    ls = src.rfind("\n", 0, start) + 1
+    text = src[ls:end]
+    lines = text.splitlines()
+    cut = len(lines) > max_lines
+    lines = lines[:max_lines]
+    # dedent
+    ind = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
+    out = "\n".join(l[ind:] for l in lines)
+    if len(out) > max_chars:
+        out, cut = out[:max_chars], True
+    return out + ("\n..." if cut else "")
+
+
+def resolve_placeholders(text, cfg):
+    def rep(m):
+        key, default = m.group(1), m.group(2)
+        if key in cfg:
+            return str(cfg[key])
+        return default if default is not None else m.group(0)
+    return re.sub(r"\$\{([^}:]+)(?::([^}]*))?\}", rep, text or "")
+
+
+def short_key(text):
+    m = re.fullmatch(r"\$\{([^}:]+)(?::[^}]*)?\}", (text or "").strip())
+    return m.group(1).split(".")[-1] if m else None
+
+
+# ==========================================================================
+# Spring Boot (Java / Kotlin)
+# ==========================================================================
+
+ANN_RE = re.compile(r"@(\w+)(\s*\((?:[^()]|\([^()]*\))*\))?")
+CLASS_RE = re.compile(r"\b(class|interface|record|enum|object)\s+([A-Z]\w*)")
+JFIELD_RE = re.compile(
+    r"((?:@\w+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)"
+    r"(?:(?:private|protected|public|static|final|transient|volatile)\s+)*"
+    r"([A-Z][\w.]*(?:\s*<[^;(){}=]*>)?)\s+(\w+)\s*(?:=[^;{}]*)?;")
+KFIELD_RE = re.compile(r"(?:(?:private|protected|internal|public|override|lateinit)\s+)*(?:val|var)\s+(\w+)\s*:\s*([A-Z][\w.]*)")
+JMETHOD_RE = re.compile(
+    r"((?:@\w+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)"
+    r"(?:(?:public|protected|private|static|final|abstract|synchronized|default|native)\s+)*"
+    r"(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>\s+)?"
+    r"([\w.$]+(?:\s*<[^;{}()]*?>)?(?:\[\])*)\s+(\w+)\s*\(")
+KMETHOD_RE = re.compile(
+    r"((?:@\w+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)"
+    r"(?:(?:override|public|private|protected|internal|open|suspend|inline|operator)\s+)*"
+    r"fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(\w+)\s*\(")
+MAPPINGS = {"GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT", "DeleteMapping": "DELETE",
+            "PatchMapping": "PATCH", "RequestMapping": None}
+EXTERNAL_TYPES = {
+    "RestTemplate": "http", "WebClient": "http", "RestClient": "http", "KafkaTemplate": "kafka",
+    "StreamBridge": "kafka", "JdbcTemplate": "sql", "NamedParameterJdbcTemplate": "sql",
+    "RabbitTemplate": "rabbit", "JmsTemplate": "jms", "MongoTemplate": "mongo",
+    "RedisTemplate": "redis", "StringRedisTemplate": "redis", "S3Client": "s3", "AmazonS3": "s3",
+    "SqsTemplate": "sqs", "SnsTemplate": "sns", "JavaMailSender": "mail",
+}
+NOT_CALLS = {"if", "for", "while", "switch", "catch", "return", "new", "throw", "synchronized",
+             "super", "this", "assert", "try", "else", "when"}
+
+
+def parse_anns(text):
+    out = {}
+    for m in ANN_RE.finditer(text):
+        args = (m.group(2) or "").strip()
+        if args.startswith("("):
+            args = args[1:-1]
+        out.setdefault(m.group(1), args)
+    return out
+
+
+def ann_strings(args, *attrs):
+    """Strings of the given attributes (or the positional value) of an annotation."""
+    if not args:
+        return []
+    for a in attrs:
+        m = re.search(r"\b%s\s*=\s*(\{[^}]*\}|\[[^\]]*\]|\"[^\"]*\"|[\w.]+)" % a, args)
+        if m:
+            vals = re.findall(r'"([^"]*)"', m.group(1))
+            return vals or [m.group(1)]
+    m = re.match(r'^\s*(\{[^}]*\}|\[[^\]]*\]|"[^"]*")', args)
+    if m:
+        return re.findall(r'"([^"]*)"', m.group(1))
+    return []
+
+
+def split_args(text):
+    """Arguments of a call, given the text right after '(' (stops at the closing paren)."""
+    out, depth, cur, q = [], 0, "", None
+    for c in text:
+        if q:
+            cur += c
+            if c == q:
+                q = None
+            continue
+        if c in "\"'`":
+            q = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+            continue
+        cur += c
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def first_arg(src_args):
+    """First argument text of a call, given the text right after '('."""
+    depth = 0
+    for i, c in enumerate(src_args):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return src_args[:i].strip()
+            depth -= 1
+        elif c == "," and depth == 0:
+            return src_args[:i].strip()
+    return src_args.strip()
+
+
+class SpringAnalyzer:
+    def __init__(self, root, project_root, module, model, cfg):
+        self.root = root
+        self.proot = project_root
+        self.module = module
+        self.m = model
+        self.cfg = cfg
+        self.classes = {}
+        self.db_label = "Database"
+        url = cfg.get("spring.datasource.url", "")
+        mdb = re.match(r"jdbc:(\w+)", url)
+        if mdb:
+            self.db_label = {"postgresql": "PostgreSQL", "mysql": "MySQL", "oracle": "Oracle",
+                             "sqlserver": "SQL Server", "h2": "H2", "mariadb": "MariaDB",
+                             "db2": "DB2"}.get(mdb.group(1), mdb.group(1))
+        elif cfg.get("spring.data.mongodb.uri") or cfg.get("spring.data.mongodb.host"):
+            self.db_label = "MongoDB"
+
+    # ---------------- parsing ----------------
+    def run(self):
+        for path in walk(self.root, (".java", ".kt")):
+            self.parse_file(path)
+        for c in self.classes.values():
+            for name, meths in c["methods"].items():
+                for meth in meths:
+                    if meth["body"]:
+                        self.calls(c, meth)
+        self.entries()
+
+    def parse_file(self, path):
+        src = read(path)
+        if not src:
+            return
+        lang = "kt" if path.endswith(".kt") else "java"
+        s = strip_comments(src, lang)
+        m = mask_strings(s, lang)
+        L = Lines(src)
+        relp = rel(self.proot, path)
+        for cm in CLASS_RE.finditer(m):
+            if cm.start() > 0 and m[cm.start() - 1] == "@":
+                continue
+            brace = self._body_open(m, cm.end())
+            if brace < 0:
+                continue
+            end = match_close(m, brace)
+            pre_start = max(0, cm.start() - 3000)
+            pre = m[pre_start:cm.start()]
+            cut = max(pre.rfind(";"), pre.rfind("}"), pre.rfind("{"))
+            anns = parse_anns(s[pre_start + cut + 1:cm.start()])
+            header = s[cm.end():brace]
+            name = cm.group(2)
+            c = {"name": name, "kw": cm.group(1), "file": relp, "line": L.at(cm.start()),
+                 "anns": anns, "src": src, "s": s, "m": m, "lang": lang, "L": L,
+                 "start": brace, "end": end, "fields": {}, "values": {}, "methods": {},
+                 "supers": [], "entity": None}
+            ctor = ""
+            if lang == "kt" and header.lstrip().startswith("("):
+                hs = header.index("(")
+                hm = mask_strings(header, lang)
+                he = match_close(hm, hs, "(", ")")
+                ctor, header = header[hs + 1:he], header[he + 1:]
+            kw = re.search(r"\b(extends|implements)\b|:", header)
+            if kw:
+                c["supers"] = re.findall(r"\b([A-Z]\w*)", header[kw.start():])
+            mrepo = re.search(r"(\w*Repository)\s*<\s*(\w+)", header)
+            if mrepo:
+                c["entity"] = mrepo.group(2)
+            c["kind"] = self._kind(c)
+            if c["kind"] == "client":
+                fa = anns.get("FeignClient", "")
+                c["feign"] = {"name": (ann_strings(fa, "name", "value") or [name])[0],
+                              "url": (ann_strings(fa, "url") or [""])[0]}
+            top = blank_nested(m, brace, end + 1)
+            self._fields(c, top, brace, ctor)
+            self._methods(c, top, brace)
+            # inner classes are parsed by their own CLASS_RE match; last definition wins
+            if name not in self.classes or c["kind"] != "class":
+                self.classes[name] = c
+
+    @staticmethod
+    def _body_open(m, pos):
+        depth = 0
+        for i in range(pos, min(len(m), pos + 2000)):
+            ch = m[i]
+            if ch in "(<":
+                depth += 1
+            elif ch in ")>":
+                depth -= 1
+            elif ch == "{" and depth <= 0:
+                return i
+            elif ch == ";" and depth <= 0:
+                return -1
+            elif ch == "\n" and depth <= 0 and m[i:i + 3] == "\n\n":
+                return -1
+        return -1
+
+    def _kind(self, c):
+        a, n = c["anns"], c["name"]
+        if "RestController" in a or "Controller" in a:
+            return "controller"
+        if "FeignClient" in a:
+            return "client"
+        if "Repository" in a or any(x.endswith("Repository") for x in c["supers"]):
+            return "repository"
+        if "Service" in a:
+            return "service"
+        if "Entity" in a or "Document" in a or "Table" in a:
+            return "entity"
+        if "Configuration" in a:
+            return "config"
+        for suf, k in (("Controller", "controller"), ("Resource", "controller"), ("ServiceImpl", "service"),
+                       ("Service", "service"), ("Repository", "repository"), ("Dao", "repository"),
+                       ("Client", "client"), ("Listener", "component"), ("Publisher", "component"),
+                       ("Producer", "component"), ("Consumer", "component")):
+            if n.endswith(suf):
+                return k
+        if "Component" in a:
+            return "component"
+        return "class"
+
+    def _fields(self, c, top, off, ctor):
+        s = c["s"]
+        if c["lang"] == "java":
+            for fm in JFIELD_RE.finditer(top):
+                typ = re.sub(r"\s*<.*", "", fm.group(2)).split(".")[-1]
+                c["fields"][fm.group(3)] = typ
+                ann = s[off + fm.start(1):off + fm.end(1)]
+                mv = re.search(r'@Value\s*\(\s*"\$\{([^}:"]+)', ann)
+                if mv:
+                    c["values"][fm.group(3)] = mv.group(1)
+        else:
+            for text in (top, ctor):
+                for fm in KFIELD_RE.finditer(text):
+                    c["fields"][fm.group(1)] = fm.group(2).split(".")[-1]
+            for mv in re.finditer(r'@Value\s*\(\s*"\\?\$\{([^}:"]+)[^)]*\)\s*(?:\w+\s+)*(?:val|var)\s+(\w+)', ctor + s[off:c["end"]]):
+                c["values"][mv.group(2)] = mv.group(1)
+
+    def _methods(self, c, top, off):
+        s, m, L = c["s"], c["m"], c["L"]
+        rx = JMETHOD_RE if c["lang"] == "java" else KMETHOD_RE
+        for mm in rx.finditer(top):
+            name = mm.group(3) if c["lang"] == "java" else mm.group(2)
+            if name in NOT_CALLS:
+                continue
+            p_open = off + mm.end() - 1
+            p_close = match_close(m, p_open, "(", ")")
+            params = s[p_open + 1:p_close]
+            j = p_close + 1
+            body = None
+            if c["lang"] == "java":
+                tm = re.match(r"\s*(?:throws\s+[\w.,\s]+)?\s*([{;])", m[j:j + 300])
+                if tm and tm.group(1) == "{":
+                    bs = j + tm.start(1)
+                    body = (bs, match_close(m, bs))
+            else:
+                tm = re.match(r"[^{=\n]*?([{=])", m[j:j + 300])
+                if tm and tm.group(1) == "{":
+                    bs = j + tm.start(1)
+                    body = (bs, match_close(m, bs))
+                elif tm:
+                    bs = j + tm.start(1)
+                    nl = m.find("\n", bs)
+                    body = (bs, nl if nl != -1 else len(m))
+            anns = parse_anns(s[off + mm.start(1):off + mm.end(1)])
+            meth = {"name": name, "anns": anns, "params": params, "line": L.at(off + mm.start(2)),
+                    "start": off + mm.start(2), "body": body,
+                    "ret": mm.group(2) if c["lang"] == "java" else ""}
+            c["methods"].setdefault(name, []).append(meth)
+
+    # ---------------- graph ----------------
+    def impl_of(self, cname):
+        c = self.classes.get(cname)
+        if not c:
+            return None
+        if c["kw"] != "interface" or c["kind"] in ("repository", "client"):
+            return c
+        impls = [x for x in self.classes.values() if cname in x["supers"] and x["kw"] != "interface"]
+        impls.sort(key=lambda x: (not x["name"].endswith("Impl"), "mock" in x["name"].lower()))
+        return impls[0] if impls else c
+
+    def mnode(self, c, mname):
+        nid = f"{self.module}:java:{c['name']}.{mname}"
+        meths = c["methods"].get(mname) or []
+        meth = next((x for x in meths if x["body"]), meths[0] if meths else None)
+        line = meth["line"] if meth else c["line"]
+        snip = ""
+        if meth:
+            end = meth["body"][1] + 1 if meth["body"] else meth["start"] + 200
+            snip = snippet_of(c["src"], meth["start"], end)
+        kind = c["kind"] if c["kind"] != "class" else "component"
+        self.m.node(nid, f"{c['name']}.{mname}()", kind, c["file"], line, c["name"],
+                    module=self.module, snippet=snip, symbol=f"{c['name']}.{mname}()",
+                    detail=f"{c['kw']} {c['name']} ({kind})"
+                           + (f", implements {', '.join(c['supers'][:3])}" if c["supers"] and c["kind"] not in ("repository",) else ""))
+        return nid
+
+    def calls(self, c, meth):
+        src_id = self.mnode(c, meth["name"])
+        bs, be = meth["body"]
+        bm, bsrc = c["m"][bs:be], c["s"][bs:be]
+        for cm in re.finditer(r"(?<![\w.])(?:this\.)?(\w+)\s*\.\s*(\w+)\s*\(", bm):
+            var, called = cm.group(1), cm.group(2)
+            args = bsrc[cm.end():cm.end() + 400]
+            if var in c["fields"]:
+                typ = c["fields"][var]
+                if typ in EXTERNAL_TYPES:
+                    self.external(c, src_id, EXTERNAL_TYPES[typ], typ, called, args, bsrc, cm.start())
+                    continue
+                target = self.impl_of(typ)
+                if target:
+                    self.link(src_id, target, called)
+            elif re.match(r"[A-Z]", var) and var in self.classes and self.classes[var]["kind"] not in ("entity",):
+                self.link(src_id, self.classes[var], called)
+        own = set(c["methods"])
+        for cm in re.finditer(r"(?:(?<![\w.])|this\.|this::)(\w+)\s*(?:\(|(?=[,)]))", bm):
+            name = cm.group(1)
+            if name in own and name != meth["name"] and name not in NOT_CALLS:
+                pre = bm[max(0, cm.start() - 6):cm.start()]
+                if cm.group(0).endswith("(") or "::" in pre or "this::" in cm.group(0):
+                    tgt = self.mnode(c, name)
+                    self.m.edge(src_id, tgt)
+
+    def link(self, src_id, target, called):
+        if target["kind"] == "client" and "feign" in target:
+            self.feign_node(src_id, target, called)
+            return
+        tid = self.mnode(target, called)
+        self.m.edge(src_id, tid)
+        if target["kind"] == "repository":
+            ent = self.classes.get(target.get("entity") or "")
+            table = None
+            if ent:
+                t = ann_strings(ent["anns"].get("Table", ""), "name", "value")
+                table = t[0] if t else ent["name"]
+            table = table or (target.get("entity") or target["name"].replace("Repository", ""))
+            dbid = f"{self.module}:db:{table}"
+            self.m.node(dbid, f"{table} (table)", "db", group=self.db_label, module=self.module,
+                        detail=f"{self.db_label} table/collection used through {target['name']}"
+                               + (f"; entity {ent['name']} in {ent['file']}" if ent else ""),
+                        file=ent["file"] if ent else None, line=ent["line"] if ent else None)
+            op = "read" if re.match(r"(find|get|read|count|exists|query|search|stream|load)", called) else "write"
+            self.m.edge(tid, dbid, op)
+
+    def feign_node(self, src_id, target, called):
+        f = target["feign"]
+        meths = target["methods"].get(called) or []
+        verb, path, line = "", "", target["line"]
+        if meths:
+            meth = meths[0]
+            line = meth["line"]
+            for an, v in MAPPINGS.items():
+                if an in meth["anns"]:
+                    args = meth["anns"][an]
+                    verb = v or ((re.findall(r"RequestMethod\.(\w+)", args) or ["ANY"])[0])
+                    path = (ann_strings(args, "value", "path") or [""])[0]
+        url = resolve_placeholders(f["url"], self.cfg)
+        nid = f"{self.module}:http:feign:{target['name']}.{called}"
+        self.m.node(nid, f"{f['name']}: {verb} {path}".strip(), "http", target["file"], line,
+                    f"{f['name']} API", module=self.module, symbol=f"{target['name']}.{called}()",
+                    snippet=snippet_of(target["src"], meths[0]["start"], meths[0]["start"] + 300) if meths else "",
+                    detail=f"Feign client {target['name']} -> {url or f['url'] or '(url from discovery)'}"
+                           + (f"  [config: {f['url']}]" if f["url"].startswith("${") else ""))
+        self.m.edge(src_id, nid, verb)
+
+    def external(self, c, src_id, kind, typ, called, args, bsrc, pos):
+        arg = first_arg(args)
+        def val(a):
+            a = a.strip()
+            if a[:1] in "\"'":
+                return a.strip("\"'"), None
+            if a in c["values"]:
+                key = c["values"][a]
+                return resolve_placeholders("${%s}" % key, self.cfg), key
+            return a, None
+        if kind == "kafka" and called in ("send", "sendDefault", "executeInTransaction"):
+            topic, key = val(arg)
+            label = key.split(".")[-1] if key else topic
+            nid = f"{self.module}:kafka:{key or topic}"
+            self.m.node(nid, f"Kafka: {label}", "queue", group="Kafka", module=self.module,
+                        detail=f"topic {topic}" + (f" (config key {key}; value differs per environment)" if key else ""))
+            self.m.edge(src_id, nid, "publish")
+        elif kind == "http":
+            if called in ("get", "post", "put", "delete", "patch"):
+                verb = called.upper()
+                mu = re.search(r"\.uri\(\s*([^,)]+)", bsrc[pos:pos + 400])
+                url, key = val(mu.group(1)) if mu else ("(see code)", None)
+            else:
+                verb = ("GET" if called.startswith("get") else "POST" if called.startswith("post")
+                        else "PATCH" if called.startswith("patch") else called.upper())
+                if called == "exchange":
+                    mv = re.search(r"HttpMethod\.(\w+)", args)
+                    verb = mv.group(1) if mv else "HTTP"
+                url, key = val(arg)
+            nid = f"{self.module}:http:{verb}:{url}"
+            host = re.match(r"https?://[^/]+", url or "")
+            self.m.node(nid, f"HTTP {verb} {url}", "http", group=host.group(0) if host else "External HTTP",
+                        module=self.module, detail=f"{typ}.{called}" + (f"; URL from config key {key}" if key else ""))
+            self.m.edge(src_id, nid, verb)
+        elif kind == "sql":
+            mt = re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+([\w.\"]+)", arg, re.I)
+            table = mt.group(1).strip('"') if mt else "sql"
+            nid = f"{self.module}:db:{table}"
+            self.m.node(nid, f"{table} (table)", "db", group=self.db_label, module=self.module,
+                        detail=f"SQL via {typ}")
+            op = (re.match(r"\W*(\w+)", arg.strip("\"'")) or [None, "sql"])[1].upper()
+            self.m.edge(src_id, nid, op)
+        else:
+            target, key = val(arg)
+            nid = f"{self.module}:ext:{typ}:{target[:60]}"
+            self.m.node(nid, f"{typ}: {target[:50]}", "queue" if kind in ("rabbit", "jms", "sqs", "sns") else "http",
+                        group=typ, module=self.module, detail=f"{typ}.{called}(...)")
+            self.m.edge(src_id, nid, called)
+
+    # ---------------- entry points ----------------
+    def entries(self):
+        for c in self.classes.values():
+            prefixes = [""]
+            if c["kind"] == "controller" and "RequestMapping" in c["anns"]:
+                prefixes = ann_strings(c["anns"]["RequestMapping"], "value", "path") or [""]
+            for meths in c["methods"].values():
+                for meth in meths:
+                    self._entry_for(c, meth, prefixes)
+
+    def _entry_for(self, c, meth, prefixes):
+        a = meth["anns"]
+        info = {}
+        if c["kind"] == "controller":
+            for an, verb in MAPPINGS.items():
+                if an not in a:
+                    continue
+                args = a[an]
+                paths = ann_strings(args, "value", "path") or [""]
+                verbs = [verb] if verb else (re.findall(r"RequestMethod\.(\w+)", args) or ["ANY"])
+                p = meth["params"]
+                body = re.search(r"@RequestBody\s+(?:@\w+(?:\([^)]*\))?\s+)*(?:final\s+)?([\w.<>]+)", p)
+                if not body and c["lang"] == "kt":
+                    body = re.search(r"@RequestBody\s+(?:@\w+\s+)*\w+\s*:\s*([\w.<>]+)", p)
+                pv = re.findall(r"@PathVariable(?:\([^)]*\))?\s+(?:final\s+)?[\w<>]+\s+(\w+)", p)
+                qp = re.findall(r"@RequestParam(?:\([^)]*\))?\s+(?:final\s+)?[\w<>]+\s+(\w+)", p)
+                if body:
+                    info["Request body"] = body.group(1)
+                if pv:
+                    info["Path variables"] = ", ".join(pv)
+                if qp:
+                    info["Query params"] = ", ".join(qp)
+                if meth["ret"]:
+                    info["Returns"] = meth["ret"]
+                hid = self.mnode(c, meth["name"])
+                for pre in prefixes:
+                    for path in paths:
+                        for v in verbs:
+                            self.m.entry(type="REST", method=v.upper(), path=join_path(pre, path),
+                                         handler=hid, file=c["file"], line=meth["line"],
+                                         module=self.module, info=dict(info),
+                                         symbol=f"{c['name']}.{meth['name']}()")
+                return
+        listeners = {"KafkaListener": ("KAFKA", ("topics", "topicPattern", "value")),
+                     "RabbitListener": ("RABBIT", ("queues", "value")),
+                     "JmsListener": ("JMS", ("destination",)),
+                     "SqsListener": ("SQS", ("value", "queueNames"))}
+        for an, (typ, attrs) in listeners.items():
+            if an in a:
+                raw = ann_strings(a[an], *attrs) or ["?"]
+                for t in raw:
+                    shown = resolve_placeholders(t, self.cfg)
+                    self.m.entry(type=typ, method="CONSUME", path=shown, handler=self.mnode(c, meth["name"]),
+                                 file=c["file"], line=meth["line"], module=self.module,
+                                 info={"Config key": t} if t.startswith("${") else {},
+                                 symbol=f"{c['name']}.{meth['name']}()")
+        if "Scheduled" in a:
+            args = a["Scheduled"]
+            mc = re.search(r'(cron|fixedRate|fixedDelay|fixedRateString|fixedDelayString)\s*=\s*("[^"]*"|[\w.]+)', args)
+            what = f"{mc.group(1)} {mc.group(2).strip(chr(34))}" if mc else "schedule"
+            self.m.entry(type="SCHEDULED", method="JOB", path=resolve_placeholders(what, self.cfg),
+                         handler=self.mnode(c, meth["name"]), file=c["file"], line=meth["line"],
+                         module=self.module, info={}, symbol=f"{c['name']}.{meth['name']}()")
+
+
+# ==========================================================================
+# Go (gin, echo, chi, gorilla/mux, fiber, net/http)
+# ==========================================================================
+
+GO_FUNC_RE = re.compile(r"^func\s*(?:\(\s*(\w+)?\s*\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\(", re.M)
+GO_ROUTER_CTORS = re.compile(r"(\w+)\s*:?=\s*(?:gin\.(?:Default|New)|chi\.NewRouter|chi\.NewMux|mux\.NewRouter|"
+                             r"echo\.New|fiber\.New|http\.NewServeMux|httprouter\.New)\s*\(")
+GO_ROUTER_TYPES = re.compile(r"\*?(?:gin\.(?:Engine|RouterGroup|IRouter\w*)|chi\.(?:Router|Mux)|mux\.Router|"
+                             r"echo\.(?:Echo|Group)|fiber\.(?:App|Router)|http\.ServeMux|\w*Router\w*|\w*Group)\b")
+GO_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "Any", "Get", "Post", "Put",
+            "Delete", "Patch", "Head", "Options", "HandleFunc", "Handle", "All"}
+GO_GENERIC = {"Error", "String", "Close", "Get", "Set", "Run", "Start", "Stop", "New", "Do", "Write",
+              "Read", "Init", "Name", "Len", "Add", "Delete", "Update", "Create", "List", "Find", "Next"}
+GO_BUILTINS = {"len", "cap", "make", "new", "append", "copy", "delete", "panic", "recover", "print",
+               "println", "close", "min", "max", "func", "if", "for", "switch", "return", "go", "defer",
+               "string", "int", "int64", "float64", "byte", "rune", "error", "bool", "uint", "any"}
+
+
+class GoAnalyzer:
+    def __init__(self, root, project_root, module, model):
+        self.root = root
+        self.proot = project_root
+        self.module = module
+        self.m = model
+        self.files = []
+        self.funcs = {}          # (pkg, recvType or "", name) -> info
+        self.by_name = {}        # name -> [keys]
+        self.structs = {}        # type -> {field: (pkgAlias, Type)}
+        self.ifaces = set()
+        self.pkgs = set()
+        self.frameworks = set()
+        self.port = None
+
+    def run(self):
+        for path in walk(self.root, (".go",)):
+            if path.endswith("_test.go") or "/mocks/" in path.replace("\\", "/"):
+                continue
+            self.index(path)
+        mounts = self.find_mounts()
+        for f in self.files:
+            self.routes(f, mounts)
+        return self
+
+    # ---------------- index ----------------
+    def index(self, path):
+        src = read(path)
+        if not src:
+            return
+        s = strip_comments(src, "go")
+        m = mask_strings(s, "go")
+        pm = re.search(r"^package\s+(\w+)", m, re.M)
+        pkg = pm.group(1) if pm else "main"
+        self.pkgs.add(pkg)
+        imports = re.findall(r'"([^"]+)"', " ".join(re.findall(r"import\s*\(([\s\S]*?)\)", s)) +
+                             " ".join(re.findall(r'^import\s+(?:\w+\s+)?("[^"]+")', s, re.M)))
+        for imp in imports:
+            for fw, key in (("gin", "gin-gonic/gin"), ("echo", "labstack/echo"), ("chi", "go-chi/chi"),
+                            ("gorilla/mux", "gorilla/mux"), ("fiber", "gofiber/fiber"),
+                            ("httprouter", "julienschmidt/httprouter"), ("grpc", "google.golang.org/grpc")):
+                if key in imp:
+                    self.frameworks.add(fw)
+        f = {"path": path, "rel": rel(self.proot, path), "src": src, "s": s, "m": m, "pkg": pkg,
+             "L": Lines(src), "funcs": []}
+        self.files.append(f)
+        mp = re.search(r'(?:Run|ListenAndServe(?:TLS)?|Listen|Start)\(\s*"[^"]*:(\d{2,5})"', s) or \
+            re.search(r'Addr:\s*"[^"]*:(\d{2,5})"', s)
+        if mp and not self.port:
+            self.port = mp.group(1)
+        for tm in re.finditer(r"\btype\s+(\w+)\s+(struct|interface)\s*\{", m):
+            end = match_close(m, tm.end() - 1)
+            body = s[tm.end():end]
+            if tm.group(2) == "interface":
+                self.ifaces.add(tm.group(1))
+                continue
+            fields = {}
+            for line in re.split(r"[;\n]", body):
+                fm = re.match(r"^\s*(\w+(?:\s*,\s*\w+)*)\s+\*?(?:\[\])?\*?(?:(\w+)\.)?(\w+)", line)
+                if fm:
+                    for name in re.split(r"\s*,\s*", fm.group(1)):
+                        fields[name] = (fm.group(2), fm.group(3))
+            self.structs[tm.group(1)] = fields
+        for fm in GO_FUNC_RE.finditer(m):
+            recv_var, recv_type, name = fm.group(1), fm.group(2) or "", fm.group(3)
+            p_open = fm.end() - 1
+            p_close = match_close(m, p_open, "(", ")")
+            body_open = self._body_open(m, p_close + 1)
+            if body_open < 0:
+                continue
+            body_end = match_close(m, body_open)
+            params = {}
+            for pm2 in re.finditer(r"(\w+)\s+\*?(?:(\w+)\.)?(\w+)", s[p_open + 1:p_close]):
+                params[pm2.group(1)] = (pm2.group(2), pm2.group(3))
+            info = {"file": f, "pkg": pkg, "recv_var": recv_var, "recv_type": recv_type, "name": name,
+                    "start": fm.start(), "body": (body_open, body_end), "line": f["L"].at(fm.start()),
+                    "params": params, "sig": s[fm.start():body_open].strip()}
+            key = (pkg, recv_type, name)
+            self.funcs[key] = info
+            self.by_name.setdefault(name, []).append(key)
+            f["funcs"].append(info)
+
+    @staticmethod
+    def _body_open(m, i):
+        depth = 0
+        n = len(m)
+        while i < n:
+            c = m[i]
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            elif c == "{" and depth == 0:
+                if re.search(r"(interface|struct)\s*$", m[max(0, i - 12):i]):
+                    i = match_close(m, i) + 1
+                    continue
+                return i
+            elif c == "\n" and depth == 0 and i > 0 and m[i - 1] not in ",(":
+                # declaration without body (e.g. assembly stubs)
+                if not re.search(r"[\w)\]*]\s*$", m[max(0, i - 2):i]):
+                    pass
+            i += 1
+        return -1
+
+    # ---------------- nodes ----------------
+    def kind_for(self, pkg, typ, name):
+        t = f"{pkg} {typ} {name}".lower()
+        for words, k in ((("handler", "controller", "api", "route", "http", "endpoint", "server"), "controller"),
+                         (("service", "usecase", "svc", "business", "domain"), "service"),
+                         (("repo", "store", "dao", "db", "persistence", "storage", "repository"), "repository"),
+                         (("client", "notifier", "gateway", "adapter", "producer", "publisher"), "client")):
+            if any(w in t for w in words):
+                return k
+        return "function"
+
+    def fnode(self, key):
+        info = self.funcs[key]
+        pkg, typ, name = key
+        label = f"{typ}.{name}()" if typ else f"{pkg}.{name}()"
+        nid = f"{self.module}:go:{pkg}.{typ}.{name}"
+        f = info["file"]
+        self.m.node(nid, label, self.kind_for(pkg, typ, name), f["rel"], info["line"],
+                    group=typ or f"package {pkg}", module=self.module, symbol=label,
+                    snippet=snippet_of(f["src"], info["start"], info["body"][1] + 1),
+                    detail=f"package {pkg}" + (f", method on {typ}" if typ else ", function"))
+        if nid not in getattr(self, "_done", set()):
+            self._done = getattr(self, "_done", set()) | {nid}
+            self.calls(info, nid)
+        return nid
+
+    def method_on(self, typ, name, prefer_pkg=None):
+        """Key of method `name` on type `typ` (or on an implementation if typ is an interface)."""
+        cands = [k for k in self.by_name.get(name, []) if k[1]]
+        exact = [k for k in cands if k[1] == typ]
+        if exact:
+            return exact[0]
+        if typ in self.ifaces or not exact:
+            tl = typ.lower()
+            cands.sort(key=lambda k: (not (k[1].lower() in tl or tl in k[1].lower()),
+                                      "mock" in k[1].lower(), k[0] != prefer_pkg))
+            return cands[0] if cands else None
+        return None
+
+    def calls(self, info, src_id):
+        f = info["file"]
+        bs, be = info["body"]
+        bm, bsrc = f["m"][bs:be], f["s"][bs:be]
+        rv, rt, pkg = info["recv_var"], info["recv_type"], info["pkg"]
+        fields = self.structs.get(rt, {})
+        for cm in re.finditer(r"(?<![\w.])(\w+)\.(\w+)\.(\w+)\s*\(", bm):
+            v, fld, meth = cm.groups()
+            if v == rv and fld in fields:
+                key = self.method_on(fields[fld][1], meth, fields[fld][0])
+                if key:
+                    self.m.edge(src_id, self.fnode(key))
+        for cm in re.finditer(r"(?<![\w.])(\w+)\.(\w+)\s*\(", bm):
+            v, name = cm.groups()
+            key = None
+            if v == rv and rt:
+                key = (pkg, rt, name) if (pkg, rt, name) in self.funcs else None
+            elif v in self.pkgs and v not in info["params"]:
+                key = next((k for k in self.by_name.get(name, []) if k[0] == v and not k[1]), None)
+            elif v in info["params"]:
+                ptype = info["params"][v][1]
+                if ptype in self.structs or ptype in self.ifaces:
+                    key = self.method_on(ptype, name)
+            if key is None and name not in GO_GENERIC and len(name) > 3:
+                cands = [k for k in self.by_name.get(name, []) if k[1] and "mock" not in k[1].lower()]
+                if len(cands) == 1 and v not in ("c", "ctx", "w", "r", "http", "json", "fmt", "log", "errors"):
+                    key = cands[0]
+            if key and key in self.funcs and key != (pkg, rt, info["name"]):
+                self.m.edge(src_id, self.fnode(key))
+        for cm in re.finditer(r"(?<![\w.])(\w+)\s*\(", bm):
+            name = cm.group(1)
+            if name in GO_BUILTINS:
+                continue
+            key = (pkg, "", name)
+            if key in self.funcs and name != info["name"]:
+                self.m.edge(src_id, self.fnode(key))
+        self.externals(f, bm, bsrc, src_id)
+
+    def externals(self, f, bm, bsrc, src_id):
+        for em in re.finditer(r"\.(Query|QueryRow|Exec|QueryContext|QueryRowContext|ExecContext|Select|"
+                              r"Get|NamedExec|NamedQuery|Raw|QueryxContext|Queryx|SelectContext|GetContext)\s*\(", bm):
+            args = bsrc[em.end():em.end() + 600]
+            sm = re.search(r'([`"])([\s\S]*?)\1', args[:400])
+            if not sm:
+                continue
+            sql = sm.group(2)
+            tm = re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+([\w.\"]+)", sql, re.I)
+            vm = re.match(r"\s*(\w+)", sql)
+            if not tm or not vm or vm.group(1).upper() not in ("SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "UPSERT", "MERGE"):
+                continue
+            table = tm.group(1).strip('"')
+            nid = f"{self.module}:db:{table}"
+            self.m.node(nid, f"{table} (table)", "db", group="Database", module=self.module,
+                        detail="SQL: " + re.sub(r"\s+", " ", sql)[:160])
+            self.m.edge(src_id, nid, vm.group(1).upper())
+        for em in re.finditer(r"\.(?:Table|Model)\(\s*(?:\"(\w+)\"|&?(\w+)\{)", bsrc):
+            table = em.group(1) or em.group(2)
+            nid = f"{self.module}:db:{table}"
+            self.m.node(nid, f"{table} (gorm)", "db", group="Database", module=self.module, detail="GORM model/table")
+            self.m.edge(src_id, nid)
+        for em in re.finditer(r"http\.(Get|Post|Head|PostForm)\(\s*", bm):
+            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]))
+        for em in re.finditer(r"http\.NewRequest(?:WithContext)?\(\s*", bm):
+            parts = split_args(bsrc[em.end():em.end() + 400])
+            if "ctx" in parts[0].lower() or "context" in parts[0].lower():
+                parts = parts[1:]
+            if len(parts) >= 2:
+                verb = re.sub(r"^http\.Method", "", parts[0]).strip('"').upper()
+                self._http(src_id, verb, parts[1])
+        for em in re.finditer(r"\.R\(\)[\s\S]{0,200}?\.(Get|Post|Put|Delete|Patch)\(\s*", bm):
+            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]))
+        for em in re.finditer(r"\bTopic:\s*([^,}\n]+)", bsrc):
+            t = em.group(1).strip().strip('"')
+            nid = f"{self.module}:kafka:{t}"
+            self.m.node(nid, f"Kafka: {t}", "queue", group="Kafka", module=self.module, detail=f"topic {t}")
+            self.m.edge(src_id, nid, "publish")
+
+    def _http(self, src_id, verb, expr):
+        url = go_url(expr)
+        nid = f"{self.module}:http:{verb}:{url}"
+        host = re.match(r"https?://[^/]+", url)
+        base = re.match(r"\{(\w+)\}", url)
+        grp = host.group(0) if host else (f"{{{base.group(1)}}}" if base else "External HTTP")
+        self.m.node(nid, f"HTTP {verb} {url}", "http", group=grp, module=self.module, detail=f"Go HTTP call: {expr[:120]}")
+        self.m.edge(src_id, nid, verb)
+
+    # ---------------- routes ----------------
+    def _router_vars(self, info):
+        f = info["file"]
+        bs, be = info["body"]
+        body = f["m"][bs:be]
+        vars_ = {v for v, (_, t) in info["params"].items() if GO_ROUTER_TYPES.fullmatch(t) or
+                 GO_ROUTER_TYPES.search(f"{_}.{t}" if _ else t)}
+        vars_ |= {m.group(1) for m in GO_ROUTER_CTORS.finditer(body)}
+        changed = True
+        while changed:
+            changed = False
+            for gm in re.finditer(r"(\w+)\s*:?=\s*(\w+)\.(?:Group|PathPrefix|Route|Subrouter|Prefix)\(", body):
+                if gm.group(2) in vars_ and gm.group(1) not in vars_:
+                    vars_.add(gm.group(1))
+                    changed = True
+        vars_.add("http")
+        return vars_
+
+    def _prefixes(self, info, base):
+        f = info["file"]
+        bs, be = info["body"]
+        body, src = f["m"][bs:be], f["s"][bs:be]
+        pre = {}
+        for v in self._router_vars(info):
+            pre.setdefault(v, base)
+        for gm in re.finditer(r"(\w+)\s*:?=\s*(\w+)\.(?:Group|PathPrefix|Prefix)\(\s*", body):
+            lit = literal(src, gm.end(), 0) or ""
+            pre[gm.group(1)] = join_path(pre.get(gm.group(2), base), lit) if lit else pre.get(gm.group(2), base)
+        regions = []
+        for rm in re.finditer(r"(\w+)\.Route\(\s*", body):
+            lit = literal(src, rm.end(), 0)
+            if lit is None:
+                continue
+            fm = re.search(r"func\s*\(\s*(\w+)\s+[\w.*]+\)\s*\{", body[rm.end():rm.end() + 200])
+            if not fm:
+                continue
+            o = rm.end() + fm.end() - 1
+            regions.append((o, match_close(body, o), fm.group(1), rm.group(1), lit))
+        return pre, regions, body, src
+
+    def find_mounts(self):
+        mounts = {}
+        for _ in range(3):
+            for f in self.files:
+                for info in f["funcs"]:
+                    base = mounts.get(info["name"], "")
+                    pre, regions, body, src = self._prefixes(info, base)
+                    for mm in re.finditer(r"(\w+)\.Mount\(\s*", body):
+                        lit = literal(src, mm.end(), 0)
+                        cm = re.search(r",\s*(?:\w+\.)?(\w+)\s*\(?", body[mm.end():mm.end() + 120])
+                        if lit is not None and cm:
+                            mounts[cm.group(1)] = join_path(pre.get(mm.group(1), base), lit)
+                    for cm in re.finditer(r"(?:\w+\.)?(\w+)\(\s*(\w+)\.Group\(\s*", body):
+                        lit = literal(src, cm.end(), 0)
+                        if lit is not None:
+                            mounts[cm.group(1)] = join_path(pre.get(cm.group(2), base), lit)
+                    for cm in re.finditer(r"(?:\w+\.)?(\w+)\(\s*(\w+)\s*\)", body):
+                        if cm.group(2) in pre and pre[cm.group(2)] not in ("", "/") and cm.group(1) in self.by_name:
+                            mounts.setdefault(cm.group(1), pre[cm.group(2)])
+        return mounts
+
+    def routes(self, f, mounts):
+        for info in f["funcs"]:
+            base = mounts.get(info["name"], "")
+            pre, regions, body, src = self._prefixes(info, base)
+            routers = set(pre)
+            for rm in re.finditer(r"(?<![\w.])(\w+)\.(\w+)\(\s*", body):
+                var, verb = rm.groups()
+                if verb not in GO_VERBS or var not in routers:
+                    continue
+                path = literal(src, rm.end(), 0)
+                if path is None:
+                    continue
+                if var == "http" and verb not in ("HandleFunc", "Handle"):
+                    continue
+                call_open = rm.end() - 1
+                while body[call_open] != "(":
+                    call_open -= 1
+                call_close = match_close(body, call_open, "(", ")")
+                args = src[call_open + 1:call_close]
+                handler_expr = args.split(",", 1)[1].strip() if "," in args else ""
+                prefix = pre.get(var, base)
+                for (o, c, v, outer, lit) in sorted(regions, key=lambda r: r[0]):
+                    if o < rm.start() < c and v == var:
+                        prefix = join_path(self._region_prefix(regions, o, outer, pre, base), lit)
+                methods = [verb.upper()] if verb.upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS") else ["ANY"]
+                mm = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(.*)$", path)
+                if mm:
+                    methods, path = [mm.group(1)], mm.group(2)
+                mx = re.match(r"\s*\.Methods\(([^)]*)\)", body[call_close + 1:call_close + 120])
+                if mx:
+                    methods = re.findall(r"[A-Z]+", src[call_close + 1:call_close + 120][mx.start(1):mx.end(1)]) or methods
+                full = join_path(prefix, path) if path not in ("", "/") else (prefix or "/")
+                hid = self.handler_node(info, handler_expr, call_open + 1 + args.find(handler_expr) + info["body"][0] if handler_expr else 0)
+                for meth in methods:
+                    self.m.entry(type="REST", method=meth, path=full, handler=hid, file=f["rel"],
+                                 line=f["L"].at(info["body"][0] + rm.start()), module=self.module,
+                                 info={"Framework": ", ".join(sorted(self.frameworks)) or "net/http",
+                                       "Registered in": f"{info['name']}()"},
+                                 symbol=self.m.nodes[hid]["symbol"] if hid in self.m.nodes else handler_expr)
+
+    def _region_prefix(self, regions, pos, var, pre, base):
+        prefix = pre.get(var, base)
+        for (o, c, v, outer, lit) in sorted(regions, key=lambda r: r[0]):
+            if o < pos < c and v == var:
+                prefix = join_path(self._region_prefix(regions, o, outer, pre, base), lit)
+        return prefix
+
+    def handler_node(self, info, expr, abs_pos):
+        f = info["file"]
+        expr_m = mask_strings(expr, "go")
+        if re.match(r"\s*func\s*\(", expr_m):
+            o = abs_pos + expr_m.find("{")
+            info2 = dict(info, name=f"{info['name']}$inline", start=abs_pos, body=(o, match_close(f["m"], o)),
+                         line=f["L"].at(abs_pos), recv_var=None, recv_type="", params={})
+            nid = f"{self.module}:go:inline:{f['rel']}:{info2['line']}"
+            self.m.node(nid, f"inline handler ({os.path.basename(f['rel'])}:{info2['line']})", "controller",
+                        f["rel"], info2["line"], group=f"package {info['pkg']}", module=self.module,
+                        snippet=snippet_of(f["src"], abs_pos, info2["body"][1] + 1),
+                        symbol="inline func", detail="anonymous handler function")
+            self.calls(info2, nid)
+            return nid
+        tokens = [t for t in re.finditer(r"([A-Za-z_]\w*(?:\.\w+)?)\s*(\()?", expr_m)]
+        cands = [t.group(1) for t in tokens if not t.group(2)] or [t.group(1) for t in tokens]
+        for tok in reversed(cands):
+            if "." in tok:
+                a, b = tok.split(".", 1)
+                if a in self.pkgs:
+                    key = next((k for k in self.by_name.get(b, []) if k[0] == a and not k[1]), None)
+                else:
+                    keys = [k for k in self.by_name.get(b, []) if k[1]]
+                    keys.sort(key=lambda k: (self.kind_for(*k) != "controller", "mock" in k[1].lower()))
+                    key = keys[0] if keys else None
+            else:
+                key = (info["pkg"], "", tok) if (info["pkg"], "", tok) in self.funcs else None
+            if key:
+                return self.fnode(key)
+        nid = f"{self.module}:go:unresolved:{expr.strip()[:60]}"
+        self.m.node(nid, expr.strip()[:60] or "handler", "controller", f["rel"], info["line"],
+                    module=self.module, detail="handler expression not resolved to a function")
+        return nid
+
+
+def go_url(expr):
+    """Readable URL from a Go expression: "a" + x.base + "/p/" + id -> {base}/p/{id}."""
+    expr = expr.strip()
+    fm = re.match(r'fmt\.Sprintf\(\s*"([^"]*)"\s*(?:,(.*))?\)$', expr, re.S)
+    if fm:
+        args = [a.strip().split(".")[-1] for a in (fm.group(2) or "").split(",") if a.strip()]
+        out = fm.group(1)
+        for a in args:
+            out = re.sub(r"%[sdvq]", "{%s}" % re.sub(r"\W", "", a), out, count=1)
+        return out
+    parts = []
+    for p in re.split(r"\s*\+\s*", expr):
+        if p[:1] in "\"`":
+            parts.append(p.strip("\"`"))
+        elif p:
+            parts.append("{%s}" % re.sub(r"\(.*", "", p).split(".")[-1])
+    return "".join(parts)
+
+
+# ==========================================================================
+# React (React Router, Next.js) + API calls
+# ==========================================================================
+
+JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs")
+HTTP_OBJ = r"(?:axios|\w*[aA]pi\w*|\w*[cC]lient\w*|http\w*|\$http|request|instance|service|fetcher|ky)"
+
+
+def js_url(text):
+    """`${import.meta.env.VITE_X}/a/${id}` -> {VITE_X}/a/:id"""
+    def rep(m):
+        expr = m.group(1).strip()
+        last = re.split(r"[.\s]", expr)[-1]
+        if m.start() == 0 or re.search(r"(URL|URI|BASE|HOST|API|ENV|ORIGIN|DOMAIN|ENDPOINT)", expr, re.I):
+            return "{%s}" % last
+        return ":" + re.sub(r"\W", "", last)
+    return re.sub(r"\$\{([^}]*)\}", rep, text)
+
+
+class ReactAnalyzer:
+    def __init__(self, root, project_root, module, model, pkg):
+        self.root = root
+        self.proot = project_root
+        self.module = module
+        self.m = model
+        self.pkg = pkg
+        deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        self.is_next = "next" in deps
+        self.files = {}
+        self.base_urls = []
+        self.env_reads = []
+
+    def run(self):
+        for path in walk(self.root, JS_EXTS):
+            low = path.lower()
+            if re.search(r"\.(test|spec|stories|cy|d)\.[jt]sx?$", low):
+                continue
+            self.parse(path)
+        for f in self.files.values():
+            self.jsx_routes(f)
+            self.object_routes(f)
+        if self.is_next:
+            self.next_routes()
+        return self
+
+    def parse(self, path):
+        src = read(path, 600_000)
+        if not src:
+            return
+        s = strip_comments(src, "js")
+        m = mask_strings(s, "js")
+        f = {"path": path, "rel": rel(self.proot, path), "src": src, "s": s, "m": m, "L": Lines(src),
+             "imports": {}, "deps": set(), "http": []}
+        d = os.path.dirname(path)
+        for im in re.finditer(r"\bimport\s+(?:type\s+)?([\w*{}\s,$]+?)\s+from\s+['\"]([^'\"]+)['\"]", s):
+            target = self.resolve(d, im.group(2))
+            if not target:
+                continue
+            f["deps"].add(target)
+            spec = im.group(1)
+            dm = re.match(r"\s*([\w$]+)", spec)
+            if dm and dm.group(1) not in ("type",):
+                f["imports"][dm.group(1)] = target
+            for nm in re.finditer(r"([\w$]+)(?:\s+as\s+([\w$]+))?", (re.search(r"\{([^}]*)\}", spec) or [None, ""])[1]):
+                f["imports"][nm.group(2) or nm.group(1)] = target
+        for im in re.finditer(r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:React\.)?lazy\(\s*\(\)\s*=>\s*import\(\s*['\"]([^'\"]+)['\"]", s):
+            target = self.resolve(d, im.group(2))
+            if target:
+                f["imports"][im.group(1)] = target
+                f["deps"].add(target)
+        for im in re.finditer(r"\b(?:export\s+(?:\*|\{[^}]*\})\s+from|import\(|require\()\s*['\"]([^'\"]+)['\"]", s):
+            target = self.resolve(d, im.group(1))
+            if target:
+                f["deps"].add(target)
+        L = f["L"]
+        pats = [
+            (r"\bfetch\(\s*", None),
+            (rf"\b{HTTP_OBJ}\.(get|post|put|delete|patch|head)\s*(?:<[^>()]*>)?\(\s*", 1),
+        ]
+        for rx, vg in pats:
+            for hm in re.finditer(rx, m):
+                arg = first_arg(s[hm.end():hm.end() + 500])
+                if not arg or arg[0] not in "`'\"":
+                    if not re.match(r"[\w.]+$", arg or ""):
+                        continue
+                    url = "{%s}" % arg.split(".")[-1]
+                else:
+                    url = js_url(arg[1:-1] if arg[-1] == arg[0] else arg[1:])
+                if vg:
+                    verb = hm.group(vg).upper()
+                else:
+                    mm = re.search(r"method\s*:\s*['\"](\w+)", s[hm.end():hm.end() + 400])
+                    verb = mm.group(1).upper() if mm else "GET"
+                f["http"].append((verb, url, L.at(hm.start())))
+        for hm in re.finditer(r"\bquery\s*:\s*\(?[\w\s,{}]*\)?\s*=>\s*(?:\(\s*\{\s*url\s*:\s*)?([`'\"])", s):
+            q = hm.group(1)
+            e = s.find(q, hm.end())
+            body = s[hm.end():e]
+            mm = re.search(r"method\s*:\s*['\"](\w+)", s[e:e + 200])
+            f["http"].append(((mm.group(1).upper() if mm else "GET"), js_url(body), L.at(hm.start())))
+        for bm in re.finditer(r"baseURL\s*:\s*([^,}\n]+)", s):
+            self.base_urls.append((bm.group(1).strip(), f["rel"]))
+        for em in re.finditer(r"(?:process\.env|import\.meta\.env)\.([A-Z_][A-Z0-9_]*)", s):
+            self.env_reads.append((em.group(1), f["rel"], L.at(em.start())))
+        self.files[path] = f
+
+    def resolve(self, d, spec):
+        if spec.startswith("."):
+            base = os.path.normpath(os.path.join(d, spec))
+        elif spec.startswith(("@/", "~/")):
+            base = os.path.join(self.root, "src", spec[2:])
+        elif spec.startswith(("src/", "app/", "components/", "pages/")):
+            base = os.path.join(self.root, spec) if not spec.startswith("src/") else os.path.join(self.root, spec)
+        else:
+            return None
+        for ext in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"):
+            p = base + ext
+            if os.path.isfile(p):
+                return p
+        return None
+
+    # ---------------- routes ----------------
+    def jsx_routes(self, f):
+        m, s = f["m"], f["s"]
+        if "<Route" not in m:
+            return
+        events = [(x.start(), "open") for x in re.finditer(r"<Route\b", m)]
+        events += [(x.start(), "close") for x in re.finditer(r"</Route\s*>", m)]
+        stack = []
+        for pos, ev in sorted(events):
+            if ev == "close":
+                if stack:
+                    stack.pop()
+                continue
+            depth, i = 0, pos
+            while i < len(m):
+                if m[i] == "{":
+                    depth += 1
+                elif m[i] == "}":
+                    depth -= 1
+                elif m[i] == ">" and depth == 0:
+                    break
+                i += 1
+            tag = s[pos:i + 1]
+            selfclose = m[i - 1] == "/"
+            pm = re.search(r"\bpath\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|\{\s*[\"'`]([^\"'`]*)[\"'`]\s*\})", tag)
+            path = next((g for g in pm.groups() if g is not None), None) if pm else None
+            index = bool(re.search(r"\bindex\b(?!\s*=\s*\{\s*false)", tag))
+            comp = re.search(r"element\s*=\s*\{\s*<\s*([A-Z][\w.]*)", tag) or \
+                re.search(r"(?:component|Component)\s*=\s*\{\s*([A-Z][\w.]*)", tag)
+            parents = [p for p in stack if p]
+            if path is not None or index:
+                full = join_path(*parents, path or "") if not (path or "").startswith("/") else join_path(path)
+                redirect = re.search(r"<Navigate\b[^>]*\bto\s*=\s*[{\"']+\s*[\"'`]?([^\"'`}]+)", tag)
+                self.add_route(f, full, comp.group(1) if comp else None, f["L"].at(pos),
+                               redirect.group(1) if redirect else None, index=index)
+            if not selfclose:
+                stack.append(path if path and not path.startswith("/") else (path or ""))
+                if path and path.startswith("/"):
+                    stack[:] = [path]
+
+    def object_routes(self, f):
+        m, s = f["m"], f["s"]
+        if not re.search(r"createBrowserRouter|createHashRouter|createMemoryRouter|useRoutes|RouteObject|"
+                         r"\broutes\s*[:=]\s*\[", m):
+            return
+        events = []
+        for x in re.finditer(r"[{}]", m):
+            events.append((x.start(), x.group(0)))
+        for x in re.finditer(r"\bpath\s*:\s*", m):
+            lit = literal(s, x.end(), 0)
+            if lit is not None:
+                events.append((x.start(), ("path", lit)))
+        for x in re.finditer(r"\belement\s*:\s*<\s*([A-Z][\w.]*)|\b(?:Component|component)\s*:\s*([A-Z][\w.]*)", m):
+            events.append((x.start(), ("comp", x.group(1) or x.group(2))))
+        for x in re.finditer(r"\blazy\s*:\s*\(\)\s*=>\s*import\(\s*", m):
+            lit = literal(s, x.end(), 0)
+            if lit:
+                events.append((x.start(), ("lazy", lit)))
+        for x in re.finditer(r"\bindex\s*:\s*true", m):
+            events.append((x.start(), ("index", True)))
+        for x in re.finditer(r"\bchildren\s*:", m):
+            events.append((x.start(), ("children", True)))
+        stack = []
+        for pos, ev in sorted(events, key=lambda e: e[0]):
+            if ev == "{":
+                stack.append({"pos": pos})
+            elif ev == "}":
+                if not stack:
+                    continue
+                fr = stack.pop()
+                if ("path" in fr or fr.get("index")) and any(k in fr for k in ("comp", "lazy", "children", "index")):
+                    parents = [x["path"] for x in stack if "path" in x]
+                    p = fr.get("path", "")
+                    full = join_path(p) if p.startswith("/") else join_path(*parents, p)
+                    comp = fr.get("comp")
+                    target = None
+                    if fr.get("lazy"):
+                        target = self.resolve(os.path.dirname(f["path"]), fr["lazy"])
+                    self.add_route(f, full, comp, f["L"].at(fr["pos"]), None, target=target, index=fr.get("index"))
+            elif stack:
+                k, v = ev
+                stack[-1].setdefault(k, v)
+
+    def add_route(self, f, path, comp, line, redirect=None, target=None, index=False):
+        if comp in ("Navigate", "Redirect"):
+            comp = None
+        target = target or (f["imports"].get(comp.split(".")[0]) if comp else None)
+        if comp and not target:
+            # component defined in the same file
+            if re.search(r"(?:function|const|class)\s+%s\b" % re.escape(comp), f["s"]):
+                target = f["path"]
+        info = {}
+        if comp:
+            info["Component"] = comp
+        if redirect:
+            info["Redirects to"] = redirect
+        if index:
+            info["Index route"] = "yes"
+        hid = self.page_node(target, comp) if (target or comp) else None
+        if hid is None and redirect:
+            hid = self.m.node(f"{self.module}:redirect:{path}", f"redirect -> {redirect}", "component",
+                              f["rel"], line, group="Router", module=self.module)
+        for e in self.m.entries:
+            if e.get("module") == self.module and e["type"] == "ROUTE" and e["path"] == path and e["handler"] == hid:
+                return
+        self.m.entry(type="ROUTE", method="PAGE", path=path, handler=hid, file=f["rel"], line=line,
+                     module=self.module, info=info, symbol=comp or (f"redirect -> {redirect}" if redirect else ""))
+
+    def page_node(self, target, comp):
+        if not target:
+            nid = f"{self.module}:page:{comp}"
+            self.m.node(nid, comp, "page", group=comp, module=self.module, detail="component (file not resolved)")
+            return nid
+        return self.mod_node(target, kind="page", label=comp)
+
+    def mod_node(self, path, kind=None, label=None, depth=0, seen=None):
+        f = self.files.get(path)
+        r = rel(self.proot, path)
+        nid = f"{self.module}:mod:{r}"
+        base = os.path.splitext(os.path.basename(path))[0]
+        if base == "index":
+            base = os.path.basename(os.path.dirname(path))
+        if not kind:
+            low = r.lower()
+            kind = ("service" if re.search(r"/(api|apis|services?|clients?|http|requests?|queries|store|slices?)/", "/" + low)
+                    or re.search(r"(api|service|client)\.[jt]sx?$", low)
+                    else "hook" if base.startswith("use") else "component")
+        exists = nid in self.m.nodes
+        snip = ""
+        if f:
+            dm = re.search(r"export\s+default\s+(?:async\s+)?function|export\s+(?:const|function|async)", f["s"])
+            start = dm.start() if dm else 0
+            snip = snippet_of(f["src"], start, min(len(f["src"]), start + 900))
+        self.m.node(nid, label or base, kind if kind != "hook" else "component", r,
+                    1, group=label or base, module=self.module, snippet=snip, symbol=base,
+                    detail={"page": "page component (route target)", "service": "API / data module",
+                            "component": "component or hook"}.get(kind, kind))
+        if exists or not f:
+            return nid
+        seen = seen or set()
+        seen.add(path)
+        for verb, url, line in f["http"]:
+            full = url
+            if not re.match(r"(https?://|\{)", url) and self.base_urls:
+                full = "{%s}%s" % (js_url(self.base_urls[0][0]).strip("{}").split(".")[-1].strip("`'\" "), url if url.startswith("/") else "/" + url)
+            hid = f"{self.module}:http:{verb}:{full}"
+            host = re.match(r"https?://[^/]+|\{[^}]+\}", full)
+            self.m.node(hid, f"{verb} {full}", "http", r, line, group=host.group(0) if host else "API (relative)",
+                        module=self.module, detail=f"called from {r}:{line}")
+            self.m.edge(nid, hid, verb)
+        if depth < 5:
+            for dep in sorted(f["deps"]):
+                if dep in seen or dep not in self.files:
+                    continue
+                if self.reaches_http(dep, set()):
+                    self.m.edge(nid, self.mod_node(dep, depth=depth + 1, seen=seen))
+        return nid
+
+    def reaches_http(self, path, seen, depth=0):
+        cache = self.__dict__.setdefault("_reach", {})
+        if path in cache:
+            return cache[path]
+        f = self.files.get(path)
+        if not f or path in seen or depth > 6:
+            return False
+        if f["http"]:
+            cache[path] = True
+            return True
+        seen.add(path)
+        r = any(self.reaches_http(d, seen, depth + 1) for d in f["deps"])
+        if depth == 0:
+            cache[path] = r
+        return r
+
+    def next_routes(self):
+        for top in ("pages", "src/pages", "app", "src/app"):
+            d = os.path.join(self.root, top)
+            if not os.path.isdir(d):
+                continue
+            for path in walk(d, JS_EXTS):
+                r = rel(d, path)
+                stem = os.path.splitext(r)[0]
+                parts = [p for p in stem.split("/") if not (p.startswith("(") and p.endswith(")")) and not p.startswith("@")]
+                conv = []
+                for p in parts:
+                    p = re.sub(r"^\[\[?\.\.\.(\w+)\]?\]$", r"*\1", p)
+                    p = re.sub(r"^\[(\w+)\]$", r":\1", p)
+                    conv.append(p)
+                f = self.files.get(path)
+                if not f:
+                    continue
+                if top.endswith("pages"):
+                    if parts[-1].startswith("_"):
+                        continue
+                    if conv and conv[-1] == "index":
+                        conv = conv[:-1]
+                    if conv and conv[0] == "api":
+                        self._next_api(f, join_path(*conv), ["ANY"])
+                    else:
+                        self.add_route(f, join_path(*conv), None, 1, target=path)
+                else:
+                    if parts[-1] == "page":
+                        self.add_route(f, join_path(*conv[:-1]), None, 1, target=path)
+                    elif parts[-1] == "route":
+                        verbs = re.findall(r"export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b", f["s"]) or ["ANY"]
+                        self._next_api(f, join_path(*conv[:-1]), verbs)
+
+    def _next_api(self, f, path, verbs):
+        hid = self.mod_node(f["path"], kind="controller", label=f"API {path}")
+        for v in verbs:
+            self.m.entry(type="REST", method=v, path=path, handler=hid, file=f["rel"], line=1,
+                         module=self.module, info={"Framework": "Next.js API route"}, symbol=f["rel"])
+
+
+# ==========================================================================
+# Terraform (HCL)
+# ==========================================================================
+
+def _hcl_string_end(t, i):
+    """t[i] == '"'; index after the closing quote (handles ${ } and %{ } with nested strings)."""
+    n = len(t)
+    j = i + 1
+    while j < n:
+        c = t[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == '"':
+            return j + 1
+        if c in "$%" and j + 1 < n and t[j + 1] == "{":
+            depth, k = 0, j + 1
+            while k < n:
+                if t[k] == "{":
+                    depth += 1
+                elif t[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif t[k] == '"':
+                    k = _hcl_string_end(t, k) - 1
+                k += 1
+            j = k + 1
+            continue
+        if c == "\n":
+            return j
+        j += 1
+    return n
+
+
+def hcl_prepare(text):
+    """(stripped, masked): comments blanked; in `masked` string and heredoc bodies are '_'."""
+    s = list(text)
+    m = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            e = _hcl_string_end(text, i)
+            for k in range(i + 1, max(i + 1, e - 1)):
+                if m[k] != "\n":
+                    m[k] = "_"
+            i = e
+            continue
+        if c == "<" and text.startswith("<<", i):
+            hm = re.match(r"<<-?\s*([A-Za-z_]\w*)[ \t]*\n", text[i:i + 80])
+            if hm:
+                marker = hm.group(1)
+                em = re.compile(r"^[ \t]*" + re.escape(marker) + r"[ \t]*$", re.M).search(text, i + hm.end())
+                e = em.end() if em else n
+                for k in range(i + hm.end(), em.start() if em else n):
+                    if m[k] != "\n":
+                        m[k] = "_"
+                i = e
+                continue
+        if c == "#" or (c == "/" and text.startswith("//", i)):
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+            for k in range(i, j):
+                s[k] = m[k] = " "
+            i = j
+            continue
+        if c == "/" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            for k in range(i, j):
+                if s[k] != "\n":
+                    s[k] = m[k] = " "
+            i = j
+            continue
+        i += 1
+    return "".join(s), "".join(m)
+
+
+_IDENT = re.compile(r"[A-Za-z_][\w-]*")
+
+
+def hcl_parse(s, m, start, end, L):
+    """Parse an HCL body into attributes and blocks (values kept as expression text)."""
+    items = []
+    i = start
+    while i < end:
+        c = m[i]
+        if c in " \t\r\n,;":
+            i += 1
+            continue
+        im = _IDENT.match(m, i, end)
+        if not im:
+            i += 1
+            continue
+        name = im.group(0)
+        j = im.end()
+        while j < end and m[j] in " \t":
+            j += 1
+        if j < end and m[j] == "=" and m[j + 1:j + 2] != "=":
+            k = j + 1
+            depth = 0
+            while k < end:
+                ch = m[k]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == "\n" and depth == 0:
+                    # an expression may continue after a trailing operator
+                    if not re.search(r"(\?|:|&&|\|\||[+\-*/,(]|=>)\s*$", m[j + 1:k]):
+                        break
+                k += 1
+            items.append({"t": "attr", "name": name, "expr": s[j + 1:k].strip(), "line": L.at(i), "pos": i, "end": k})
+            i = k
+            continue
+        labels = []
+        while j < end:
+            while j < end and m[j] in " \t":
+                j += 1
+            if j < end and m[j] == '"':
+                e = _hcl_string_end(s, j)
+                labels.append(s[j + 1:e - 1])
+                j = e
+            else:
+                lm = _IDENT.match(m, j, end)
+                if lm:
+                    labels.append(lm.group(0))
+                    j = lm.end()
+                else:
+                    break
+        if j < end and m[j] == "{":
+            close = match_close(m, j)
+            items.append({"t": "block", "type": name, "labels": labels, "line": L.at(i), "start": i, "end": close,
+                          "body": hcl_parse(s, m, j + 1, min(close, end), L)})
+            i = close + 1
+        else:
+            i = j + 1
+    return items
+
+
+def hcl_attrs(body, prefix=""):
+    """Flatten attributes of a body (nested blocks become prefix.attr)."""
+    out = []
+    for it in body:
+        if it["t"] == "attr":
+            out.append((prefix + it["name"], it["expr"], it["line"]))
+        else:
+            out += hcl_attrs(it["body"], prefix + it["type"] + ".")
+    return out
+
+
+def hcl_unquote(expr):
+    e = expr.strip()
+    if len(e) >= 2 and e[0] == '"' and e[-1] == '"' and _hcl_string_end(e, 0) == len(e):
+        return e[1:-1]
+    return e
+
+
+def hcl_flatten(prefix, expr, out, depth=0):
+    """Flatten an HCL value: objects become key.sub entries; lists and expressions stay as text."""
+    e = expr.strip()
+    if e.startswith("{") and e.endswith("}") and depth < 6:
+        s_, m_ = hcl_prepare(e)
+        L = Lines(e)
+        body = hcl_parse(s_, m_, 1, len(e) - 1, L)
+        entries = [it for it in body if it["t"] == "attr"]
+        # object keys written as "key" = value or key: value
+        if not entries:
+            for km in re.finditer(r'(?:^|[\n,{])\s*"?([\w.-]+)"?\s*[:=]\s*', e):
+                pass
+        if entries:
+            for it in entries:
+                hcl_flatten(f"{prefix}.{it['name']}" if prefix else it["name"], it["expr"], out, depth + 1)
+            return out
+        for km in re.finditer(r'"([^"]+)"\s*[:=]\s*("[^"]*"|[^,\n}]+)', e):
+            out[f"{prefix}.{km.group(1)}" if prefix else km.group(1)] = hcl_unquote(km.group(2))
+        if not any(k.startswith(prefix) for k in out):
+            out[prefix] = re.sub(r"\s+", " ", e)
+        return out
+    out[prefix] = hcl_unquote(re.sub(r"\s+", " ", e))
+    return out
+
+
+TF_REF_RE = re.compile(r"(?<![\w.$-])(?:(var|local|module)\.([\w-]+)(?:\.([\w-]+))?|data\.([\w-]+)\.([\w-]+)|"
+                       r"([a-z][a-z0-9]*_[a-z0-9_]+)\.([A-Za-z_][\w-]*))")
+TF_KINDS = [
+    (r"^(random|null|time|tls|local|external|template|archive)_", "helper"),
+    (r"(cloudwatch|_log_|logging|_alarm|monitor|dashboard|datadog|grafana|prometheus|newrelic|_metric)", "monitoring"),
+    (r"(_db_|_rds|rds_|dynamodb|elasticache|redshift|docdb|neptune|_sql|cosmosdb|opensearch|elasticsearch|"
+     r"memorydb|bigtable|spanner|_redis|postgres|mysql|mongodb)", "db"),
+    (r"(_sqs|_sns|kinesis|_msk|kafka|eventbridge|cloudwatch_event|event_grid|eventgrid|pubsub|mq_broker|servicebus|_sfn|step_function)", "queue"),
+    (r"(_lb|_alb|_elb|load_balancer|application_gateway|cloudfront|api_gateway|apigatewayv2|_ingress|route53|dns|"
+     r"front_door|cdn|_waf)", "edge"),
+    (r"(_iam|_kms|secret|_acm|certificate|key_vault|security_hub|guardduty|ssm_parameter|_role|_policy|cognito)", "security"),
+    (r"(_vpc|subnet|route_table|_route\b|internet_gateway|nat_gateway|security_group|network_acl|_eip|vpc_endpoint|"
+     r"virtual_network|network_interface|firewall|peering|transit_gateway|_network)", "network"),
+    (r"(_s3|_efs|_ebs|storage|bucket|_ecr|backup|glacier|fsx|_disk)", "storage"),
+    (r"(_ecs|_eks|_instance|launch_template|autoscaling|lambda|function|container|kubernetes_|helm_release|_batch|"
+     r"app_service|cloud_run|compute|_vm|virtual_machine|beanstalk|_job)", "compute"),
+]
+TF_FRIENDLY = {
+    "aws_vpc": "VPC (private network)", "aws_subnet": "Subnet", "aws_internet_gateway": "Internet gateway",
+    "aws_nat_gateway": "NAT gateway", "aws_security_group": "Security group (firewall rules)",
+    "aws_lb": "Load balancer", "aws_alb": "Load balancer", "aws_lb_listener": "Load balancer listener (port/protocol)",
+    "aws_lb_target_group": "Target group (where the LB sends traffic)", "aws_lb_listener_rule": "Listener routing rule",
+    "aws_route53_record": "DNS record", "aws_route53_zone": "DNS zone", "aws_cloudfront_distribution": "CDN distribution",
+    "aws_ecs_cluster": "ECS cluster", "aws_ecs_service": "ECS service (runs the containers)",
+    "aws_ecs_task_definition": "ECS task definition (container spec)", "aws_eks_cluster": "Kubernetes cluster (EKS)",
+    "aws_instance": "EC2 virtual machine", "aws_lambda_function": "Lambda function", "aws_autoscaling_group": "Auto scaling group",
+    "aws_db_instance": "RDS database", "aws_rds_cluster": "Aurora database cluster", "aws_db_subnet_group": "Database subnet group",
+    "aws_dynamodb_table": "DynamoDB table", "aws_elasticache_cluster": "ElastiCache (Redis/Memcached)",
+    "aws_s3_bucket": "S3 bucket", "aws_ecr_repository": "Container image registry (ECR)",
+    "aws_sqs_queue": "SQS queue", "aws_sns_topic": "SNS topic (notifications)", "aws_sns_topic_subscription": "SNS subscription",
+    "aws_msk_cluster": "Kafka cluster (MSK)", "aws_iam_role": "IAM role (permissions identity)", "aws_iam_policy": "IAM policy",
+    "aws_iam_role_policy_attachment": "Attaches a policy to a role", "aws_kms_key": "Encryption key (KMS)",
+    "aws_secretsmanager_secret": "Secret (Secrets Manager)", "aws_secretsmanager_secret_version": "Secret value",
+    "aws_acm_certificate": "TLS certificate", "aws_cloudwatch_log_group": "Log group", "aws_cloudwatch_metric_alarm": "Alarm",
+    "aws_apigatewayv2_api": "API Gateway (HTTP API)", "aws_apigatewayv2_route": "API Gateway route",
+    "aws_apigatewayv2_integration": "API Gateway integration (backend target)", "aws_iam_policy_document": "IAM policy JSON (built in code)",
+    "random_password": "Generated random password", "kubernetes_deployment": "Kubernetes deployment",
+    "kubernetes_service": "Kubernetes service", "helm_release": "Helm chart release",
+    "azurerm_resource_group": "Azure resource group", "azurerm_kubernetes_cluster": "AKS cluster",
+    "google_container_cluster": "GKE cluster", "google_sql_database_instance": "Cloud SQL database",
+}
+
+
+def tf_kind(rtype):
+    for rx, k in TF_KINDS:
+        if re.search(rx, rtype):
+            return k
+    return "infra"
+
+
+def tf_friendly(rtype):
+    if rtype in TF_FRIENDLY:
+        return TF_FRIENDLY[rtype]
+    prov, _, rest = rtype.partition("_")
+    return f"{prov.upper()} {rest.replace('_', ' ')}"
+
+
+def tf_dirs(root):
+    dirs = set()
+    for path in walk(root, (".tf",)):
+        dirs.add(os.path.dirname(path))
+    return dirs
+
+
+class TerraformAnalyzer:
+    def __init__(self, root, project_root, module, model):
+        self.root = root
+        self.proot = project_root
+        self.module = module
+        self.m = model
+        self.stacks = {}
+        self.families = []
+        self.deps = []
+        self.providers = {}
+        self.backends = set()
+        self.tf_version = ""
+
+    # ---------------- parse ----------------
+    def run(self):
+        for d in sorted(tf_dirs(self.root)):
+            self.parse_stack(d)
+        called = set()
+        for st in self.stacks.values():
+            for mc in st["modules"].values():
+                if mc["local"] in self.stacks:
+                    called.add(mc["local"])
+                    self.stacks[mc["local"]].setdefault("callers", []).append(f"{st['rel']} (module.{mc['name']})")
+        for st in self.stacks.values():
+            st["root"] = st["rel"] not in called or bool(st["backend"])
+        for st in self.stacks.values():
+            self.stack_node(st)
+        for st in self.stacks.values():
+            self.graph(st)
+        for st in self.stacks.values():
+            self.entries(st)
+        self.env_families()
+        return self
+
+    def parse_stack(self, d):
+        r = rel(self.proot, d)
+        st = {"dir": d, "rel": r, "files": [], "variables": {}, "locals": {}, "resources": {}, "data": {},
+              "modules": {}, "outputs": {}, "providers": [], "backend": None, "tfvars": []}
+        for f in sorted(os.listdir(d)):
+            p = os.path.join(d, f)
+            if not os.path.isfile(p):
+                continue
+            if f.endswith(".tf"):
+                self.parse_file(st, p)
+            elif f.endswith((".tfvars", ".tfvars.json")) or (f.endswith((".hcl", ".tfbackend")) and "backend" in f.lower()):
+                st["tfvars"].append(p)
+        self.stacks[r] = st
+
+    def parse_file(self, st, path):
+        src = read(path)
+        s, m = hcl_prepare(src)
+        L = Lines(src)
+        fr = rel(self.proot, path)
+        st["files"].append(fr)
+        for b in hcl_parse(s, m, 0, len(m), L):
+            if b["t"] != "block":
+                continue
+            t, lab = b["type"], b["labels"]
+            snip = snippet_of(src, b["start"], b["end"] + 1, max_lines=30, max_chars=2200)
+            info = {"file": fr, "line": b["line"], "snippet": snip, "body": b["body"], "attrs": hcl_attrs(b["body"])}
+            if t == "resource" and len(lab) >= 2:
+                st["resources"][f"{lab[0]}.{lab[1]}"] = dict(info, type=lab[0], name=lab[1])
+            elif t == "data" and len(lab) >= 2:
+                st["data"][f"data.{lab[0]}.{lab[1]}"] = dict(info, type=lab[0], name=lab[1])
+            elif t == "module" and lab:
+                attrs = {a: e for a, e, _ in info["attrs"]}
+                source = hcl_unquote(attrs.get("source", ""))
+                local = None
+                if source.startswith((".", "/")):
+                    local = rel(self.proot, os.path.normpath(os.path.join(os.path.dirname(path), source)))
+                st["modules"][lab[0]] = dict(info, name=lab[0], source=source, version=hcl_unquote(attrs.get("version", "")),
+                                             local=local, inputs={k: v for k, v in attrs.items()
+                                                                  if k not in ("source", "version", "providers", "count", "for_each", "depends_on")})
+                if not local:
+                    self.deps.append({"name": source, "version": hcl_unquote(attrs.get("version", "")) or "(none)",
+                                      "scope": f"module in {st['rel']}"})
+            elif t == "variable" and lab:
+                attrs = {a: e for a, e, _ in info["attrs"] if "." not in a}
+                st["variables"][lab[0]] = {"type": attrs.get("type", ""), "default": attrs.get("default"),
+                                           "description": hcl_unquote(attrs.get("description", "")),
+                                           "sensitive": attrs.get("sensitive", "") == "true", "file": fr, "line": b["line"]}
+            elif t == "output" and lab:
+                attrs = {a: e for a, e, _ in info["attrs"] if "." not in a}
+                st["outputs"][lab[0]] = {"value": attrs.get("value", ""), "description": hcl_unquote(attrs.get("description", "")),
+                                         "sensitive": attrs.get("sensitive", "") == "true", "file": fr, "line": b["line"]}
+            elif t == "locals":
+                for it in b["body"]:
+                    if it["t"] == "attr":
+                        st["locals"][it["name"]] = {"expr": it["expr"], "file": fr, "line": it["line"]}
+            elif t == "provider" and lab:
+                attrs = {a: e for a, e, _ in info["attrs"]}
+                st["providers"].append({"name": lab[0], "alias": hcl_unquote(attrs.get("alias", "")),
+                                        "region": attrs.get("region", ""), "file": fr, "line": b["line"]})
+            elif t == "terraform":
+                for it in b["body"]:
+                    if it["t"] == "attr" and it["name"] == "required_version":
+                        self.tf_version = hcl_unquote(it["expr"])
+                    if it["t"] == "block" and it["type"] == "backend":
+                        st["backend"] = {"type": (it["labels"] or ["?"])[0],
+                                         "config": {a: hcl_unquote(e) for a, e, _ in hcl_attrs(it["body"])},
+                                         "file": fr, "line": it["line"]}
+                        self.backends.add(st["backend"]["type"])
+                    if it["t"] == "block" and it["type"] == "required_providers":
+                        for p in it["body"]:
+                            if p["t"] != "attr":
+                                continue
+                            flat = hcl_flatten("", p["expr"], {})
+                            src_ = flat.get("source", p["name"])
+                            ver = flat.get("version", hcl_unquote(p["expr"]) if not p["expr"].startswith("{") else "")
+                            self.providers[p["name"]] = (src_, ver)
+
+    # ---------------- graph ----------------
+    def nid(self, st, addr):
+        return f"{self.module}:tf:{st['rel']}:{addr}"
+
+    def refs(self, st, expr, seen=None):
+        """Addresses (resource/data/module.x) referenced by an expression; locals are followed."""
+        out, uses = [], set()
+        seen = seen or set()
+        for m in TF_REF_RE.finditer(expr):
+            if m.group(1) == "local":
+                name = m.group(2)
+                uses.add(f"local.{name}")
+                if name in st["locals"] and name not in seen:
+                    seen.add(name)
+                    o2, u2 = self.refs(st, st["locals"][name]["expr"], seen)
+                    out += o2
+                    uses |= u2
+            elif m.group(1) == "var":
+                uses.add(f"var.{m.group(2)}")
+            elif m.group(1) == "module":
+                out.append(("module." + m.group(2), m.group(3) or ""))
+            elif m.group(4):
+                out.append((f"data.{m.group(4)}.{m.group(5)}", ""))
+            elif m.group(6):
+                out.append((f"{m.group(6)}.{m.group(7)}", ""))
+        return out, uses
+
+    def stack_node(self, st):
+        rel_ = st["rel"]
+        sid = f"{self.module}:tf:stack:{rel_}"
+        kind = "stack" if st["root"] else "module"
+        first = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else None)
+        extra = []
+        if st["variables"]:
+            extra.append({"title": "Variables (inputs)", "cols": ["Name", "Type", "Default", "Description"],
+                          "rows": [[k + (" (sensitive)" if v["sensitive"] else ""), v["type"],
+                                    "required" if v["default"] is None else mask_value(k if not v["sensitive"] else "secret", re.sub(r"\s+", " ", v["default"])[:80]),
+                                    v["description"]] for k, v in st["variables"].items()]})
+        if st["outputs"]:
+            extra.append({"title": "Outputs (what it exports)", "cols": ["Name", "Value", "Description"],
+                          "rows": [[k, "(sensitive)" if v["sensitive"] else re.sub(r"\s+", " ", v["value"])[:90], v["description"]]
+                                   for k, v in st["outputs"].items()]})
+        if st["locals"]:
+            extra.append({"title": "Locals", "cols": ["Name", "Expression", "Where"],
+                          "rows": [[k, re.sub(r"\s+", " ", v["expr"])[:90], f"{v['file']}:{v['line']}"] for k, v in st["locals"].items()]})
+        info_rows = []
+        if st["backend"]:
+            b = st["backend"]
+            info_rows.append(["State backend", f"{b['type']} " + ", ".join(f"{k}={v}" for k, v in b["config"].items())])
+        for p in st["providers"]:
+            info_rows.append(["Provider", f"{p['name']}" + (f" (alias {p['alias']})" if p["alias"] else "") +
+                              (f", region {p['region']}" if p["region"] else "") + f"  [{p['file']}:{p['line']}]"])
+        if st.get("callers"):
+            info_rows.append(["Used by", ", ".join(st["callers"])])
+        if st["tfvars"]:
+            info_rows.append(["Variable files", ", ".join(rel(self.proot, x) for x in st["tfvars"])])
+        info_rows.append(["Files", ", ".join(st["files"])])
+        extra.insert(0, {"title": "Stack", "cols": ["", ""], "rows": info_rows})
+        self.m.node(sid, rel_, kind, first, 1, group=rel_, module=self.module, symbol=rel_,
+                    hint="root stack" if st["root"] else "module code",
+                    detail=("Root stack: you run terraform plan/apply here." if st["root"] else
+                            "Reusable module: called by other stacks, not applied on its own.")
+                           + f" {len(st['resources'])} resources, {len(st['modules'])} module calls.",
+                    extra=extra)
+
+    def graph(self, st):
+        rel_ = st["rel"]
+        sid = f"{self.module}:tf:stack:{rel_}"
+        items = {}
+        for addr, r in list(st["resources"].items()) + list(st["data"].items()):
+            nid = self.nid(st, addr)
+            count = next((a for a, _, _ in r["attrs"] if a in ("count", "for_each")), None)
+            dep = next((e for a, e, _ in r["attrs"] if a == "depends_on"), None)
+            _, uses = self.refs(st, " ".join(e for _, e, _ in r["attrs"]))
+            det = tf_friendly(r["type"]) + (f". Multiple copies via {count}." if count else ".")
+            if uses:
+                det += " Uses " + ", ".join(sorted(uses)[:8]) + "."
+            self.m.node(nid, addr, "tfdata" if addr.startswith("data.") else tf_kind(r["type"]), r["file"], r["line"],
+                        group=rel_, module=self.module, snippet=r["snippet"], symbol=addr, detail=det,
+                        hint=tf_friendly(r["type"]),
+                        extra=[{"title": "Settings", "cols": ["Attribute", "Value"],
+                                "rows": [[a, mask_value(a, re.sub(r"\s+", " ", e)[:120])] for a, e, _ in r["attrs"][:40]]}])
+            items[addr] = (nid, r)
+        for name, mc in st["modules"].items():
+            nid = self.nid(st, "module." + name)
+            det = f"Calls module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "") + "."
+            self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=rel_, module=self.module,
+                        snippet=mc["snippet"], symbol=f"module.{name}", detail=det,
+                        hint="module " + (mc["local"] or mc["source"].split("/")[-2] if "/" in mc["source"] else mc["source"]),
+                        extra=[{"title": "Inputs passed to the module", "cols": ["Input", "Value"],
+                                "rows": [[k, mask_value(k, re.sub(r"\s+", " ", v)[:120])] for k, v in mc["inputs"].items()]}])
+            items["module." + name] = (nid, mc)
+        targets = set()
+        for addr, (nid, r) in items.items():
+            for a, e, _ in r["attrs"]:
+                if a in ("source", "version"):
+                    continue
+                found, _ = self.refs(st, e)
+                for ref, sub in found:
+                    if ref in items and ref != addr:
+                        lbl = a.split(".")[-1] if a != "depends_on" else "depends on"
+                        if ref.startswith("module.") and sub:
+                            lbl = sub
+                        self.m.edge(nid, items[ref][0], lbl)
+                        targets.add(ref)
+        for name, mc in st["modules"].items():
+            src_id = items["module." + name][0]
+            if mc["local"] and mc["local"] in self.stacks:
+                self.m.edge(src_id, f"{self.module}:tf:stack:{mc['local']}", "module code")
+            elif mc["source"]:
+                ext = f"{self.module}:tf:ext:{mc['source']}"
+                self.m.node(ext, mc["source"].split("//")[0][-48:], "module", group="external modules", module=self.module,
+                            detail=f"External module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "")
+                                   + ". Its code is not in this repository.")
+                self.m.edge(src_id, ext, mc["version"] or "module code")
+        tops = [a for a in items if a not in targets] or list(items)
+        tops.sort(key=lambda a: (not a.startswith("module."), tf_kind(items[a][1].get("type", "")) not in ("edge",), a))
+        for a in tops:
+            self.m.edge(sid, items[a][0], "")
+
+    def entries(self, st):
+        sid = f"{self.module}:tf:stack:{st['rel']}"
+        env, _ = detect_env(st["rel"] + "/x.tf")
+        info = {"Kind": "root stack (plan/apply here)" if st["root"] else "reusable module",
+                "Resources": str(len(st["resources"])), "Module calls": str(len(st["modules"]))}
+        if st["root"] and env != "default":
+            info["Environment"] = env
+        if st["backend"]:
+            info["State"] = f"{st['backend']['type']}: " + st["backend"]["config"].get("key", "") if st["backend"]["config"] else st["backend"]["type"]
+        if st.get("callers"):
+            info["Used by"] = ", ".join(st["callers"])
+        if st["outputs"]:
+            info["Outputs"] = ", ".join(st["outputs"])
+        first = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else "")
+        self.m.entry(type="STACK" if st["root"] else "MODULE", method="ROOT" if st["root"] else "MODULE",
+                     path=st["rel"], handler=sid, file=first, line=1, module=self.module, info=info, symbol=st["rel"])
+        for addr, r in st["resources"].items():
+            if r["type"] == "aws_apigatewayv2_route":
+                rk = next((hcl_unquote(e) for a, e, _ in r["attrs"] if a == "route_key"), "")
+                mm = re.match(r"(\w+)\s+(\S+)", rk)
+                self.m.entry(type="API GATEWAY", method=(mm.group(1) if mm else "ANY"), path=(mm.group(2) if mm else rk),
+                             handler=self.nid(st, addr), file=r["file"], line=r["line"], module=self.module,
+                             info={"Stack": st["rel"], "Resource": addr}, symbol=addr)
+            if r["type"] in ("aws_lb_listener_rule", "aws_alb_listener_rule"):
+                for a, e, _ in r["attrs"]:
+                    if a.endswith("path_pattern.values"):
+                        for v in re.findall(r'"([^"]+)"', e):
+                            self.m.entry(type="LB RULE", method="ANY", path=v, handler=self.nid(st, addr),
+                                         file=r["file"], line=r["line"], module=self.module,
+                                         info={"Stack": st["rel"], "Resource": addr}, symbol=addr)
+
+    # ---------------- environments ----------------
+    def env_families(self):
+        envs_found = set()
+        # (a) variable files per stack: defaults vs each *.tfvars
+        for st in self.stacks.values():
+            if not st["tfvars"]:
+                continue
+            raw = {"default": {}}
+            sens = {k for k, v in st["variables"].items() if v["sensitive"]}
+            for k, v in st["variables"].items():
+                if v["default"] is not None:
+                    hcl_flatten("var." + k, v["default"], raw["default"])
+            files = [{"path": st["variables"][k]["file"], "env": "default"} for k in list(st["variables"])[:1]]
+            folder_env, _ = detect_env(st["rel"] + "/x.tf")
+            for p in st["tfvars"]:
+                r = rel(self.proot, p)
+                fname = os.path.basename(p)
+                if fname in ("terraform.tfvars", "terraform.tfvars.json") or fname.endswith(".auto.tfvars"):
+                    env = folder_env
+                else:
+                    env, _ = detect_env(r)
+                    if env == "default":
+                        env = os.path.splitext(fname)[0].replace(".tfvars", "")
+                files.append({"path": r, "env": env})
+                prefix = "backend." if fname.endswith((".hcl", ".tfbackend")) else "var."
+                text = read(p)
+                vals = {}
+                if p.endswith(".json"):
+                    try:
+                        vals = {prefix + k: v for k, v in flatten_json(json.loads(text)).items()}
+                    except ValueError:
+                        pass
+                else:
+                    s_, m_ = hcl_prepare(text)
+                    for it in hcl_parse(s_, m_, 0, len(m_), Lines(text)):
+                        if it["t"] == "attr":
+                            hcl_flatten(prefix + it["name"], it["expr"], vals)
+                for k in list(vals):
+                    if k.split(".")[1] in sens:
+                        vals[k] = "***** (sensitive)"
+                raw.setdefault(env, {}).update(vals)
+            if not raw["default"]:
+                del raw["default"]
+                files = [f for f in files if f["env"] != "default"]
+            if len(raw) > 1 or folder_env != "default":
+                if folder_env != "default" and set(raw) <= {"default", folder_env}:
+                    continue  # covered by the env-folder comparison below
+                self.families.append(self._family(f"{st['rel']}/*.tfvars", raw, files))
+                envs_found |= set(raw)
+        # (b) one folder per environment: compare module inputs, backend, provider and tfvars
+        groups = {}
+        for st in self.stacks.values():
+            if not st["root"]:
+                continue
+            env, fam = detect_env(st["rel"] + "/main.tf")
+            if env == "default":
+                continue
+            vals = {}
+            for name, mc in st["modules"].items():
+                for k, v in mc["inputs"].items():
+                    hcl_flatten(f"module.{name}.{k}", v, vals)
+                if mc["version"]:
+                    vals[f"module.{name}.version"] = mc["version"]
+            if st["backend"]:
+                for k, v in st["backend"]["config"].items():
+                    vals[f"backend.{k}"] = v
+            for p in st["providers"]:
+                if p["region"]:
+                    vals[f"provider.{p['name']}.region"] = hcl_unquote(p["region"])
+            for k, v in st["variables"].items():
+                if v["default"] is not None:
+                    hcl_flatten("var." + k, v["default"], vals)
+            for p in st["tfvars"]:
+                if os.path.basename(p) in ("terraform.tfvars",) or p.endswith(".auto.tfvars"):
+                    text = read(p)
+                    s_, m_ = hcl_prepare(text)
+                    for it in hcl_parse(s_, m_, 0, len(m_), Lines(text)):
+                        if it["t"] == "attr":
+                            key = "var." + it["name"]
+                            if it["name"] in st["variables"] and st["variables"][it["name"]]["sensitive"]:
+                                vals[key] = "***** (sensitive)"
+                            else:
+                                hcl_flatten(key, it["expr"], vals)
+            g = groups.setdefault(os.path.dirname(fam), {"raw": {}, "files": []})
+            g["raw"][env] = vals
+            g["files"] += [{"path": f, "env": env} for f in st["files"]] + \
+                          [{"path": rel(self.proot, p), "env": env} for p in st["tfvars"]]
+        for fam, g in groups.items():
+            if len(g["raw"]) >= 1:
+                self.families.append(self._family(f"{fam} (one folder per environment)", g["raw"], g["files"]))
+                envs_found |= set(g["raw"])
+        # (c) maps keyed by environment name (terraform.workspace lookups)
+        for st in self.stacks.values():
+            raw = {}
+            files = []
+            for kind, table in (("local", st["locals"]), ("var", st["variables"])):
+                for name, v in table.items():
+                    expr = v.get("expr") if kind == "local" else v.get("default")
+                    if not expr or "{" not in expr:
+                        continue
+                    flat = hcl_flatten("", re.sub(r"\[\s*terraform\.workspace\s*\]\s*$", "", expr.strip()), {})
+                    per_env = {}
+                    for k, val in flat.items():
+                        head, _, rest = k.partition(".")
+                        if head and env_of_name(head) and env_of_name(head) != "default":
+                            per_env.setdefault(env_of_name(head), {})[f"{kind}.{name}" + (f".{rest}" if rest else "")] = val
+                    if len(per_env) >= 2:
+                        for e, kv in per_env.items():
+                            raw.setdefault(e, {}).update(kv)
+                        files.append({"path": f"{v['file']}:{v['line']}", "env": "workspace map"})
+            if raw:
+                self.families.append(self._family(f"{st['rel']} (values chosen by terraform.workspace)", raw, files))
+                envs_found |= set(raw)
+        self.envs = envs_found
+
+    def _family(self, name, raw, files):
+        envs = sorted(raw, key=env_rank)
+        base = raw.get("default", {})
+        keys = []
+        for e in envs:
+            for k in raw[e]:
+                if k not in keys:
+                    keys.append(k)
+        eff = {}
+        for e in envs:
+            eff[e] = {}
+            for k in keys:
+                if k in raw[e]:
+                    eff[e][k] = {"v": mask_value(k, raw[e][k]), "own": True}
+                elif k in base and e != "default":
+                    eff[e][k] = {"v": mask_value(k, base[k]), "own": False}
+        return {"family": name, "module": self.module, "files": files, "envs": envs, "keys": keys, "values": eff,
+                "tags": {k: classify_value(k, next((raw[e][k] for e in envs if k in raw[e]), "")) for k in keys}}
+
+    def required_inputs(self):
+        """Root-stack variables with no default: where each one gets its value."""
+        out = []
+        for st in self.stacks.values():
+            if not st["root"]:
+                continue
+            given = {}
+            for p in st["tfvars"]:
+                text = read(p)
+                s_, m_ = hcl_prepare(text)
+                for it in hcl_parse(s_, m_, 0, len(m_), Lines(text)):
+                    if it["t"] == "attr":
+                        given.setdefault(it["name"], []).append(rel(self.proot, p))
+            for k, v in st["variables"].items():
+                if v["default"] is None:
+                    out.append({"stack": st["rel"], "name": k, "type": v["type"], "description": v["description"],
+                                "sensitive": v["sensitive"], "set_in": given.get(k, []),
+                                "declared": f"{v['file']}:{v['line']}"})
+        return out
+
+    def stack_facts(self):
+        stack, facts = [], {}
+        if self.tf_version:
+            stack.append(f"Terraform {self.tf_version}")
+        for name, (src_, ver) in sorted(self.providers.items()):
+            stack.append(f"{name} provider {ver}".strip())
+            self.deps.insert(0, {"name": src_, "version": ver or "(any)", "scope": "provider"})
+        for b in sorted(self.backends):
+            stack.append(f"{b} state backend")
+        roots = [s["rel"] for s in self.stacks.values() if s["root"]]
+        mods = [s["rel"] for s in self.stacks.values() if not s["root"]]
+        facts["Root stacks (you apply these)"] = ", ".join(roots) or "-"
+        facts["Reusable modules"] = ", ".join(mods) or "-"
+        facts["Resources declared"] = str(sum(len(s["resources"]) for s in self.stacks.values()))
+        ext = sorted({d["name"] for d in self.deps if d["scope"].startswith("module")})
+        if ext:
+            facts["External modules"] = ", ".join(ext)
+        return stack, facts
+
+
+# ==========================================================================
+# Project detection, environments, dependencies, facts
+# ==========================================================================
+
+def load_json(path):
+    try:
+        return json.loads(read(path) or "{}")
+    except ValueError:
+        return {}
+
+
+def find_modules(root):
+    mods = []
+    tf_found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
+        r = rel(root, dirpath)
+        if r != "." and (is_test_dir(r) or r.count("/") >= 4):
+            dirnames[:] = []
+            continue
+        fs = set(filenames)
+        if "go.mod" in fs:
+            mods.append(("go", dirpath))
+        if fs & {"build.gradle", "build.gradle.kts", "pom.xml"} and any(
+                os.path.isdir(os.path.join(dirpath, "src", "main", x)) for x in ("java", "kotlin")):
+            mods.append(("spring", dirpath))
+        if any(f.endswith(".tf") for f in fs):
+            tf_found.append(dirpath)
+        if "package.json" in fs:
+            pkg = load_json(os.path.join(dirpath, "package.json"))
+            deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+            if any(k in deps for k in ("react", "next", "react-dom")):
+                mods.append(("react", dirpath))
+    if tf_found:
+        common = os.path.commonpath(tf_found)
+        # one level up when all stacks sit in a single folder named like infra/terraform
+        mods.append(("terraform", common if len(tf_found) > 1 else tf_found[0]))
+    return mods
+
+
+def module_name(kind, d):
+    if kind == "terraform":
+        b = os.path.basename(os.path.abspath(d))
+        return b if b.lower() not in ("terraform", "infra", "infrastructure", "tf", "iac") else f"{os.path.basename(os.path.dirname(os.path.abspath(d)))}/{b}"
+    if kind == "react":
+        return load_json(os.path.join(d, "package.json")).get("name") or os.path.basename(d)
+    if kind == "go":
+        m = re.search(r"^module\s+(\S+)", read(os.path.join(d, "go.mod")), re.M)
+        return m.group(1).split("/")[-1] if m else os.path.basename(d)
+    for f in ("settings.gradle", "settings.gradle.kts"):
+        m = re.search(r"rootProject\.name\s*=\s*['\"]([^'\"]+)", read(os.path.join(d, f)))
+        if m:
+            return m.group(1)
+    m = re.search(r"<artifactId>([^<]+)</artifactId>", re.sub(r"<parent>.*?</parent>", "", read(os.path.join(d, "pom.xml")), flags=re.S))
+    return m.group(1) if m else os.path.basename(os.path.abspath(d))
+
+
+def readme_summary(d):
+    for name in ("README.md", "readme.md", "README.MD", "README", "README.txt", "Readme.md"):
+        text = read(os.path.join(d, name))
+        if not text:
+            continue
+        paras = re.split(r"\n\s*\n", text)
+        out = []
+        for p in paras:
+            p = p.strip()
+            if not p or p.startswith(("#", "![", "[![", "```", "<", "|", "---", "===")) or re.match(r"^[=-]+$", p):
+                continue
+            p = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", p)
+            p = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", p)
+            p = re.sub(r"[*_`]{1,3}", "", p)
+            p = re.sub(r"\s+", " ", p).strip()
+            if len(p) > 25:
+                out.append(p)
+            if sum(len(x) for x in out) > 350:
+                break
+        return " ".join(out)[:600]
+    return ""
+
+
+def deps_and_stack(kind, d):
+    deps, stack, facts = [], [], {}
+    if kind == "react":
+        pkg = load_json(os.path.join(d, "package.json"))
+        for scope, key in (("runtime", "dependencies"), ("dev", "devDependencies")):
+            for n, v in (pkg.get(key) or {}).items():
+                deps.append({"name": n, "version": v, "scope": scope})
+        names = {x["name"]: x["version"] for x in deps}
+        for lib, label in (("next", "Next.js"), ("react", "React"), ("react-router-dom", "React Router"),
+                           ("react-router", "React Router"), ("typescript", "TypeScript"), ("vite", "Vite"),
+                           ("react-scripts", "Create React App"), ("webpack", "webpack"),
+                           ("@reduxjs/toolkit", "Redux Toolkit"), ("redux", "Redux"),
+                           ("@tanstack/react-query", "React Query"), ("react-query", "React Query"),
+                           ("axios", "axios"), ("@mui/material", "MUI"), ("tailwindcss", "Tailwind"),
+                           ("jest", "Jest"), ("vitest", "Vitest"), ("cypress", "Cypress"),
+                           ("@playwright/test", "Playwright"), ("zustand", "Zustand"), ("graphql", "GraphQL"),
+                           ("@apollo/client", "Apollo")):
+            if lib in names and not any(s.startswith(label) for s in stack):
+                stack.append(f"{label} {re.sub(r'^[^0-9]*', '', names[lib])}".strip())
+        facts["Scripts"] = ", ".join(f"npm run {k}" for k in (pkg.get("scripts") or {}))
+        if pkg.get("proxy"):
+            facts["Dev proxy"] = pkg["proxy"]
+        if pkg.get("description"):
+            facts["_description"] = pkg["description"]
+    elif kind == "go":
+        text = read(os.path.join(d, "go.mod"))
+        gv = re.search(r"^go\s+([\d.]+)", text, re.M)
+        if gv:
+            stack.append(f"Go {gv.group(1)}")
+        for m in re.finditer(r"^\s*(?:require\s+)?([\w./-]+\.[\w./-]+)\s+(v[\w.+-]+)(\s*//\s*indirect)?", text, re.M):
+            deps.append({"name": m.group(1), "version": m.group(2), "scope": "indirect" if m.group(3) else "direct"})
+        for key, label in (("gin-gonic/gin", "gin"), ("labstack/echo", "echo"), ("go-chi/chi", "chi"),
+                           ("gorilla/mux", "gorilla/mux"), ("gofiber/fiber", "fiber"), ("grpc", "gRPC"),
+                           ("gorm.io", "GORM"), ("jmoiron/sqlx", "sqlx"), ("jackc/pgx", "pgx (PostgreSQL)"),
+                           ("lib/pq", "lib/pq (PostgreSQL)"), ("go-sql-driver/mysql", "MySQL"),
+                           ("segmentio/kafka-go", "Kafka"), ("IBM/sarama", "Kafka (sarama)"),
+                           ("Shopify/sarama", "Kafka (sarama)"), ("confluent-kafka-go", "Kafka"),
+                           ("redis/go-redis", "Redis"), ("spf13/viper", "viper config"),
+                           ("aws-sdk-go", "AWS SDK"), ("uber.org/zap", "zap logging"), ("sirupsen/logrus", "logrus")):
+            if any(key in x["name"] for x in deps if x["scope"] == "direct") and label not in stack:
+                stack.append(label)
+    else:
+        g = ""
+        for f in ("build.gradle", "build.gradle.kts", "pom.xml"):
+            g += read(os.path.join(d, f))
+        bv = re.search(r"org\.springframework\.boot['\"]?\)?\s*version\s*['\"]([^'\"]+)", g) or \
+            re.search(r"<artifactId>spring-boot-starter-parent</artifactId>\s*<version>([^<]+)", g)
+        if bv or "spring-boot" in g:
+            stack.append("Spring Boot " + (bv.group(1) if bv else ""))
+        jv = re.search(r"languageVersion\.(?:of|set)\(\s*(?:JavaLanguageVersion\.of\()?\s*(\d+)", g) or \
+            re.search(r"sourceCompatibility\s*=\s*['\"]?(?:JavaVersion\.VERSION_)?([\d_.]+)", g) or \
+            re.search(r"<java\.version>([^<]+)", g)
+        if jv:
+            stack.append("Java " + jv.group(1).replace("_", "."))
+        if "kotlin" in g:
+            stack.append("Kotlin")
+        for m in re.finditer(r"\b(implementation|api|compileOnly|runtimeOnly|testImplementation|annotationProcessor|"
+                             r"developmentOnly|testRuntimeOnly|kapt)\s*\(?\s*['\"]([^'\"]+)['\"]", g):
+            parts = m.group(2).split(":")
+            deps.append({"name": ":".join(parts[:2]), "version": parts[2] if len(parts) > 2 else "(managed)",
+                         "scope": m.group(1)})
+        for m in re.finditer(r"<dependency>(.*?)</dependency>", g, re.S):
+            b = m.group(1)
+            gid = re.search(r"<groupId>([^<]+)", b)
+            aid = re.search(r"<artifactId>([^<]+)", b)
+            ver = re.search(r"<version>([^<]+)", b)
+            sc = re.search(r"<scope>([^<]+)", b)
+            if gid and aid:
+                deps.append({"name": f"{gid.group(1)}:{aid.group(1)}", "version": ver.group(1) if ver else "(managed)",
+                             "scope": sc.group(1) if sc else "compile"})
+        names = " ".join(x["name"] for x in deps)
+        for key, label in (("starter-web", "Spring MVC"), ("webflux", "WebFlux"), ("data-jpa", "JPA"),
+                           ("spring-kafka", "Kafka"), ("openfeign", "OpenFeign"), ("security", "Spring Security"),
+                           ("oauth2", "OAuth2"), ("actuator", "Actuator"), ("data-redis", "Redis"),
+                           ("data-mongodb", "MongoDB"), ("flyway", "Flyway"), ("liquibase", "Liquibase"),
+                           ("postgresql", "PostgreSQL"), ("ojdbc", "Oracle"), ("mysql", "MySQL"),
+                           ("mssql", "SQL Server"), ("springdoc", "OpenAPI (springdoc)"), ("springfox", "Swagger (springfox)"),
+                           ("lombok", "Lombok"), ("mapstruct", "MapStruct"), ("resilience4j", "Resilience4j"),
+                           ("amqp", "RabbitMQ"), ("aws", "AWS SDK"), ("batch", "Spring Batch"), ("graphql", "GraphQL")):
+            if key in names and label not in stack:
+                stack.append(label)
+        dm = re.search(r"^\s*description\s*=\s*['\"]([^'\"]+)", g, re.M) or re.search(r"<description>([^<]+)", g)
+        if dm:
+            facts["_description"] = dm.group(1).strip()
+        facts["Run locally"] = "./gradlew bootRun" if "gradle" in "".join(os.listdir(d)) else "mvn spring-boot:run"
+    return deps, stack, facts
+
+
+def code_env_reads(d):
+    out = []
+    rx = re.compile(r"(?:System\.getenv|os\.Getenv|os\.LookupEnv|viper\.Get\w*|env\.get)\(\s*\"([A-Za-z_][\w.]*)\"|"
+                    r"(?:process\.env|import\.meta\.env)\.([A-Z_][A-Z0-9_]*)")
+    for path in walk(d, (".java", ".kt", ".go", ".js", ".jsx", ".ts", ".tsx")):
+        text = read(path, 500_000)
+        if not text:
+            continue
+        L = None
+        for m in rx.finditer(text):
+            L = L or Lines(text)
+            out.append({"name": m.group(1) or m.group(2), "file": rel(d, path), "line": L.at(m.start())})
+            if len(out) > 400:
+                return out
+    return out
+
+
+def parse_ci(root):
+    """Environments and deploy URLs from .gitlab-ci.yml (+ local includes)."""
+    files = [os.path.join(root, ".gitlab-ci.yml")]
+    gl = os.path.join(root, ".gitlab")
+    if os.path.isdir(gl):
+        files += [p for p in walk(gl, (".yml", ".yaml"), skip_tests=False)]
+    main = read(files[0])
+    for inc in re.findall(r"local:\s*['\"]?([^'\"\s]+)", main):
+        files.append(os.path.join(root, inc.lstrip("/")))
+    jobs, variables, envs = {}, {}, []
+    for path in dict.fromkeys(files):
+        text = read(path)
+        if not text:
+            continue
+        for doc in parse_yaml(text):
+            for k, v in doc.items():
+                job, _, rest = k.partition(".")
+                if job == "variables":
+                    variables[rest] = v
+                    continue
+                if job in ("stages", "include", "default", "workflow", "image", "services", "cache", "before_script", "after_script"):
+                    continue
+                jobs.setdefault(job, {})[rest] = v
+    def lookup(job, key, depth=0):
+        j = jobs.get(job, {})
+        if key in j:
+            return j[key]
+        if depth < 3:
+            ext = [v for k, v in j.items() if k == "extends" or k.startswith("extends[")]
+            for e in ext:
+                r = lookup(e, key, depth + 1)
+                if r:
+                    return r
+        return None
+    for job in jobs:
+        if job.startswith("."):
+            continue
+        name = lookup(job, "environment.name") or lookup(job, "environment")
+        if not name:
+            continue
+        url = lookup(job, "environment.url") or ""
+        jv = {k.split(".", 1)[1]: v for k, v in jobs[job].items() if k.startswith("variables.")}
+        envs.append({"job": job, "name": name, "env": env_of_name(name) or name.split("/")[0],
+                     "url": url, "when": jobs[job].get("when", ""), "variables": jv,
+                     "file": rel(root, files[0])})
+    return envs, variables
+
+
+def build_environments(root, modules):
+    """Collect config files, group into families, compute effective values per environment."""
+    mod_dirs = sorted(((m["dir"], m["name"]) for m in modules), key=lambda x: -len(x[0]))
+    families = {}
+    files_seen = []
+    for path in walk(root, None):
+        r = rel(root, path)
+        if not is_config_file(r):
+            continue
+        env, fam = detect_env(r)
+        docs = load_config(path, r)
+        if not docs:
+            continue
+        mod = next((n for dpath, n in mod_dirs if os.path.abspath(path).startswith(os.path.abspath(dpath) + os.sep)), "project")
+        files_seen.append(r)
+        F = families.setdefault(fam, {"family": fam, "module": mod, "files": [], "raw": {}})
+        for doc in docs:
+            denv = env
+            prof = doc.get("spring.config.activate.on-profile") or doc.get("spring.profiles")
+            if prof:
+                denv = env_of_name(prof) or prof.split(",")[0].strip()
+            F["files"].append({"path": r, "env": denv})
+            F["raw"].setdefault(denv, {}).update(doc)
+    out = []
+    all_envs = set()
+    for F in families.values():
+        envs = list(F["raw"])
+        all_envs.update(envs)
+        base = F["raw"].get("default", {})
+        keys = []
+        for e in sorted(envs, key=env_rank):
+            for k in F["raw"][e]:
+                if k not in keys and not re.search(r"spring\.(config\.activate\.on-profile|profiles)$", k):
+                    keys.append(k)
+        eff = {}
+        for e in envs:
+            eff[e] = {}
+            for k in keys:
+                if k in F["raw"][e]:
+                    eff[e][k] = {"v": mask_value(k, F["raw"][e][k]), "own": True}
+                elif k in base and e != "default":
+                    eff[e][k] = {"v": mask_value(k, base[k]), "own": False}
+        out.append({"family": F["family"], "module": F["module"], "files": F["files"],
+                    "envs": sorted(envs, key=env_rank), "keys": keys, "values": eff,
+                    "tags": {k: classify_value(k, next((F["raw"][e][k] for e in envs if k in F["raw"][e]), "")) for k in keys}})
+    out.sort(key=lambda F: (F["module"], -len(F["envs"]), F["family"]))
+    return out, all_envs
+
+
+def env_rank(e):
+    return (ENV_ORDER.index(e) if e in ENV_ORDER else 50, e)
+
+
+def env_facts(families, envs):
+    facts = {e: [] for e in envs}
+    for F in families:
+        for e in F["envs"]:
+            for k, cell in F["values"].get(e, {}).items():
+                tag = F["tags"].get(k) or classify_value(k, cell["v"])
+                if tag:
+                    facts.setdefault(e, []).append({"module": F["module"], "key": k, "value": cell["v"],
+                                                    "tag": tag, "own": cell["own"], "file": F["family"]})
+    return facts
+
+
+def placeholders(families):
+    found = {}
+    for F in families:
+        for e, kv in F["values"].items():
+            for k, cell in kv.items():
+                for m in re.finditer(r"\$\{([^}:]+)(?::([^}]*))?\}", str(cell["v"])):
+                    p = found.setdefault(m.group(1), {"name": m.group(1), "default": m.group(2), "used_by": set(), "envs": set()})
+                    p["used_by"].add(k)
+                    p["envs"].add(e)
+    return [dict(v, used_by=sorted(v["used_by"]), envs=sorted(v["envs"], key=env_rank)) for v in found.values()]
+
+
+def spring_default_cfg(d):
+    cfg = {}
+    res = os.path.join(d, "src", "main", "resources")
+    for name in ("application.properties", "application.yml", "application.yaml", "bootstrap.yml"):
+        p = os.path.join(res, name)
+        if not os.path.exists(p):
+            continue
+        for doc in load_config(p, name):
+            if not (doc.get("spring.config.activate.on-profile") or doc.get("spring.profiles")):
+                cfg.update(doc)
+    return cfg
+
+
+def flow_text(e, nodes):
+    lines = []
+    for a, b, lbl in e["flow"]["edges"][:25]:
+        lines.append(f"    {nodes[a]['label']} -> {nodes[b]['label']}" + (f" [{lbl}]" if lbl else ""))
+    return "\n".join(lines)
+
+
+def build_prompt(data):
+    out = ["You are helping a developer understand a codebase. Using ONLY the facts below "
+           "(extracted automatically from the source and config), explain in plain English:",
+           "1. What this application does and who or what uses it.",
+           "2. Its main business flows, step by step.",
+           "3. Which other systems it talks to (databases, APIs, queues) and why.",
+           "4. How the environments differ (review, test, prod) and where each one runs.",
+           "If something is not covered by the facts, say it is unknown instead of guessing.", ""]
+    for m in data["modules"]:
+        out.append(f"## Module {m['name']} ({m['kind_label']})")
+        if m.get("description"):
+            out.append(f"Description: {m['description']}")
+        if m.get("readme"):
+            out.append(f"README: {m['readme']}")
+        out.append("Stack: " + ", ".join(m["stack"]))
+        for k, v in m["facts"].items():
+            out.append(f"{k}: {v}")
+        out.append("")
+    out.append("## Entry points and their flows")
+    for e in data["entries"][:80]:
+        out.append(f"- {e['type']} {e['method']} {e['path']}  (handler {e.get('symbol') or ''}, {e['file']}:{e['line']})")
+        ft = flow_text(e, data["nodes"])
+        if ft:
+            out.append(ft)
+    out.append("")
+    out.append("## Environments")
+    for env, facts in data["env"]["facts"].items():
+        if facts:
+            out.append(f"{env}: " + "; ".join(f"{f['key']}={f['value']}" for f in facts[:25]))
+    for c in data["env"]["ci"]:
+        out.append(f"Deploy job {c['job']} -> environment {c['name']} at {c['url'] or '(no url)'}")
+    return "\n".join(out)
+
+
+def analyze(root):
+    root = os.path.abspath(root)
+    model = Model()
+    T = 6
+    phase(1, T, "Detect project type", "Looking for build.gradle / pom.xml, package.json (React/Next), go.mod and *.tf files.")
+    found = find_modules(root)
+    if not found:
+        say(_c("31", "No Spring Boot, React, Go or Terraform project found here."))
+        sys.exit(2)
+    modules = []
+    for kind, d in found:
+        name = module_name(kind, d)
+        label = {"spring": "Spring Boot / Java", "react": "React", "go": "Go", "terraform": "Terraform"}[kind]
+        if kind == "react" and "next" in str(load_json(os.path.join(d, "package.json")).get("dependencies", {})):
+            label = "Next.js (React)"
+        modules.append({"name": name, "kind": kind, "kind_label": label, "dir": d, "rel": rel(root, d)})
+        say(f"found {_c('1', label)} module {_c('36', name)} in {rel(root, d)}")
+
+    phase(2, T, "Read configuration and environments",
+          "Config files per environment (application-*.yml, .env.*, values-*.yaml, config/*) and .gitlab-ci.yml.")
+    families, envs = build_environments(root, modules)
+    ci, ci_vars = [], {}
+    for d in dict.fromkeys([root] + [m["dir"] for m in modules]):
+        c, v = parse_ci(d)
+        ci += c
+        ci_vars.update(v)
+    for c in ci:
+        envs.add(c["env"])
+    envs = sorted(envs, key=env_rank)
+    say(f"{len(families)} config group(s), environments: {_c('1', ', '.join(envs) or 'none found')}")
+    for c in ci:
+        say(f"deploy job {c['job']} -> {c['env']}  {c['url']}")
+
+    phase(3, T, "Find entry points", "REST endpoints, UI routes, listeners, scheduled jobs, Terraform stacks and modules.")
+    analyzers = {}
+    for m in modules:
+        before = len(model.entries)
+        if m["kind"] == "spring":
+            a = SpringAnalyzer(m["dir"], root, m["name"], model, spring_default_cfg(m["dir"]))
+            a.run()
+        elif m["kind"] == "go":
+            a = GoAnalyzer(m["dir"], root, m["name"], model).run()
+        elif m["kind"] == "terraform":
+            a = TerraformAnalyzer(m["dir"], root, m["name"], model).run()
+            families += a.families
+            envs = sorted(set(envs) | a.envs, key=env_rank)
+        else:
+            a = ReactAnalyzer(m["dir"], root, m["name"], model, load_json(os.path.join(m["dir"], "package.json"))).run()
+        analyzers[m["name"]] = a
+        say(f"{m['name']}: {len(model.entries) - before} entry point(s)")
+
+    phase(4, T, "Trace flows", "Following each entry point through services, repositories and outbound calls.")
+    model.flows()
+    total_nodes = sum(len(e["flow"]["nodes"]) for e in model.entries)
+    say(f"{len(model.nodes)} components, {len(model.edges)} calls, {total_nodes} flow steps")
+
+    phase(5, T, "Collect dependencies and key facts", "Stack, versions, ports, context paths, env vars, useful URLs.")
+    env_fact = env_facts(families, envs)
+    for m in modules:
+        if m["kind"] == "terraform":
+            stack, facts = analyzers[m["name"]].stack_facts()
+            deps = analyzers[m["name"]].deps
+        else:
+            deps, stack, facts = deps_and_stack(m["kind"], m["dir"])
+        m["deps"], m["stack"] = deps, stack
+        m["description"] = facts.pop("_description", "")
+        m["readme"] = readme_summary(m["dir"])
+        a = analyzers[m["name"]]
+        if m["kind"] == "spring":
+            cfg = spring_default_cfg(m["dir"])
+            for k, lbl in (("spring.application.name", "Application name"), ("server.port", "Port (default)"),
+                           ("server.servlet.context-path", "Context path (default)"),
+                           ("spring.webflux.base-path", "Base path (default)")):
+                if cfg.get(k):
+                    facts[lbl] = cfg[k]
+            facts["Database"] = a.db_label if a.db_label != "Database" else "-"
+        if m["kind"] == "go" and a.port:
+            facts["Port"] = a.port
+        if m["kind"] == "go":
+            facts["HTTP framework"] = ", ".join(sorted(a.frameworks)) or ", ".join(
+                x for x in stack if x in ("gin", "echo", "chi", "gorilla/mux", "fiber")) or "net/http"
+        if m["kind"] == "react":
+            if a.base_urls:
+                facts["API base URL"] = a.base_urls[0][0] + f"  ({a.base_urls[0][1]})"
+        m["facts"] = facts
+        m["env_reads"] = code_env_reads(m["dir"])
+        m["counts"] = {t: sum(1 for e in model.entries if e["module"] == m["name"] and e["type"] == t)
+                       for t in sorted({e["type"] for e in model.entries if e["module"] == m["name"]})}
+        say(f"{m['name']}: {', '.join(stack) or '-'}")
+    # useful URLs: deployed URL + context path + well-known tools
+    useful = []
+    for c in ci:
+        if not c["url"]:
+            continue
+        for m in modules:
+            if m["kind"] != "spring":
+                continue
+            ctx = ""
+            for F in families:
+                if F["module"] == m["name"]:
+                    cell = F["values"].get(c["env"], F["values"].get("default", {})).get("server.servlet.context-path")
+                    if cell:
+                        ctx = cell["v"]
+            base = c["url"].rstrip("/") + ctx
+            useful.append({"env": c["env"], "label": f"{m['name']} base URL", "url": base})
+            if "Actuator" in m["stack"]:
+                useful.append({"env": c["env"], "label": "Health (actuator)", "url": base + "/actuator/health"})
+            if any("springdoc" in s or "Swagger" in s for s in m["stack"]):
+                useful.append({"env": c["env"], "label": "Swagger UI", "url": base + "/swagger-ui/index.html"})
+                useful.append({"env": c["env"], "label": "OpenAPI JSON", "url": base + "/v3/api-docs"})
+
+    data = {
+        "tool": f"projmap {VERSION}", "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "root": root, "project": os.path.basename(root),
+        "modules": [{k: v for k, v in m.items() if k != "dir"} for m in modules],
+        "nodes": model.nodes,
+        "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
+        "entries": [{k: v for k, v in e.items()} for e in model.entries],
+        "overview": model.overview(),
+        "env": {"order": envs, "families": families, "facts": env_fact, "ci": ci, "ci_vars": ci_vars,
+                "tf_required": [x for a in analyzers.values() if isinstance(a, TerraformAnalyzer) for x in a.required_inputs()],
+                "placeholders": placeholders(families), "useful": useful},
+    }
+    data["prompt"] = build_prompt(data)
+    return data
+
+
+# ==========================================================================
+# Output
+# ==========================================================================
+
+HTML_TEMPLATE = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ · project map</title>
+<style>
+:root{--bg:#f7f8fa;--panel:#fff;--ink:#1f2328;--muted:#5d6670;--line:#d9dee4;--soft:#eef1f4;--accent:#2563eb;--node:#fff;--code:#f3f5f7;--hl:#fff4c2}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1216;--panel:#171b21;--ink:#e6e9ed;--muted:#9aa4ae;--line:#2c333c;--soft:#1f252d;--accent:#6ea0ff;--node:#1b2027;--code:#11151a;--hl:#3b3418}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 20px 0}
+header h1{font-size:18px;margin:0 0 2px}
+header .meta{color:var(--muted);font-size:12px}
+nav{display:flex;gap:4px;margin-top:8px;flex-wrap:wrap}
+nav button{border:0;background:none;padding:8px 12px;font:inherit;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
+nav button.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
+main{padding:18px 20px 60px;max-width:1600px}
+section{display:none}section.on{display:block}
+h2{font-size:16px;margin:22px 0 8px}h2:first-child{margin-top:0}
+h3{font-size:14px;margin:16px 0 6px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chip{font-size:12px;padding:2px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--line)}
+.muted{color:var(--muted)}.small{font-size:12px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--muted);background:var(--soft);position:sticky;top:0}
+tr.click{cursor:pointer}tr.click:hover td{background:var(--soft)}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+td.v{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;word-break:break-all;max-width:420px}
+td.inh{color:var(--muted);font-style:italic}
+.m{display:inline-block;min-width:58px;text-align:center;font:600 11px ui-monospace,Menlo,monospace;padding:2px 6px;border-radius:4px;color:#fff;background:#64748b}
+.m.GET{background:#2563eb}.m.POST{background:#059669}.m.PUT{background:#d97706}.m.DELETE{background:#dc2626}.m.PATCH{background:#7c3aed}.m.PAGE{background:#4f46e5}.m.CONSUME{background:#db2777}.m.JOB{background:#475569}.m.ROOT{background:#7c3aed}.m.MODULE{background:#9333ea}
+input[type=search],select{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink)}
+input[type=search]{min-width:260px}
+.btn{font:inherit;font-size:12.5px;padding:5px 10px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);cursor:pointer}
+.btn:hover{border-color:var(--accent)}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.split{display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:start}.split>div{min-width:0}
+.list{max-height:calc(100vh - 210px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.list .grp{padding:8px 10px 4px;font-weight:600;font-size:12px;color:var(--muted);border-top:1px solid var(--line);cursor:pointer}
+.list .grp:hover{color:var(--accent)}
+.list .it{padding:6px 10px;cursor:pointer;display:flex;gap:8px;align-items:center;font-size:13px}
+.list .it:hover{background:var(--soft)}.list .it.on{background:var(--hl)}
+.list .it .p{word-break:break-all}
+.crumbs{font-size:13px;margin-bottom:8px}.crumbs a{color:var(--accent);cursor:pointer;text-decoration:none}.crumbs a:hover{text-decoration:underline}
+.diagram{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:auto;position:relative;min-height:140px;max-height:calc(100vh - 260px)}
+.diagram svg{display:block}
+.zoom{position:sticky;top:8px;left:8px;float:left;display:flex;gap:4px;z-index:2;margin:8px}
+.zoom .btn{padding:2px 8px}
+.legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin:8px 0}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+g.node{cursor:pointer}g.node:hover rect.box{stroke-width:2.2}
+g.node.sel rect.box{stroke-width:3}
+path.edge{fill:none;stroke:var(--muted);stroke-width:1.3;opacity:.7}
+path.edge.hot{stroke:var(--accent);opacity:1;stroke-width:2}
+text.elbl{font-size:10.5px;fill:var(--muted)}
+aside{position:fixed;top:0;right:0;width:min(520px,100vw);height:100vh;background:var(--panel);border-left:1px solid var(--line);box-shadow:-8px 0 24px rgba(0,0,0,.12);transform:translateX(105%);transition:transform .18s;z-index:10;overflow:auto;padding:16px 18px 40px}
+aside.on{transform:none}
+aside .x{position:absolute;top:10px;right:12px}
+aside pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;font-size:12px;line-height:1.4;max-height:360px}
+.loc{display:flex;gap:8px;align-items:center;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0;word-break:break-all}
+.kv{display:grid;grid-template-columns:140px 1fr;gap:4px 10px;font-size:13px}.kv div:nth-child(odd){color:var(--muted)}
+.links a{display:block;color:var(--accent);cursor:pointer;padding:2px 0;text-decoration:none;font-size:13px}.links a:hover{text-decoration:underline}
+.tag{font-size:10.5px;padding:1px 6px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--muted);margin-left:4px}
+details.fam{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:10px}
+details.fam summary{padding:10px 14px;cursor:pointer;font-weight:600}
+details.fam .body{padding:0 14px 14px;overflow:auto;max-height:70vh}
+textarea{width:100%;min-height:60vh;font:12.5px ui-monospace,Menlo,monospace;background:var(--code);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:12px}
+.note{border-left:3px solid var(--accent);padding:6px 12px;background:var(--soft);border-radius:0 8px 8px 0;margin:8px 0;font-size:13px}
+.empty{padding:30px;color:var(--muted);text-align:center}
+@media (max-width:900px){.split{grid-template-columns:1fr}.list{max-height:300px}}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="meta" id="meta"></div>
+  <nav id="tabs"></nav>
+</header>
+<main>
+  <section id="t-overview"></section>
+  <section id="t-endpoints"></section>
+  <section id="t-flows"></section>
+  <section id="t-envs"></section>
+  <section id="t-deps"></section>
+  <section id="t-prompt"></section>
+</main>
+<aside id="drawer"><button class="btn x" onclick="closeDrawer()">Close</button><div id="drawer-body"></div></aside>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = (s, el) => (el || document).querySelector(s);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const KIND = {
+  entry:{c:"#7c3aed",t:"Entry point"}, controller:{c:"#2563eb",t:"Controller / handler"}, service:{c:"#059669",t:"Service"},
+  repository:{c:"#d97706",t:"Repository / data access"}, db:{c:"#b45309",t:"Database table"}, http:{c:"#0891b2",t:"Outbound HTTP"},
+  queue:{c:"#db2777",t:"Queue / topic"}, client:{c:"#0d9488",t:"Client / adapter"}, page:{c:"#4f46e5",t:"Page"},
+  component:{c:"#64748b",t:"Component / class"}, function:{c:"#475569",t:"Function"}, entity:{c:"#a16207",t:"Entity"},
+  config:{c:"#6b7280",t:"Configuration"}, class:{c:"#64748b",t:"Class"},
+  stack:{c:"#7c3aed",t:"Terraform root stack"}, module:{c:"#9333ea",t:"Terraform module"}, network:{c:"#0284c7",t:"Network"},
+  edge:{c:"#2563eb",t:"Traffic entry (LB, DNS, API GW, CDN)"}, compute:{c:"#059669",t:"Compute (containers, VMs, functions)"},
+  storage:{c:"#ca8a04",t:"Storage"}, security:{c:"#dc2626",t:"Security / IAM / secrets"}, monitoring:{c:"#64748b",t:"Monitoring / logs"},
+  helper:{c:"#94a3b8",t:"Helper (random, null…)"}, tfdata:{c:"#a3a3a3",t:"Data source (read-only lookup)"}, infra:{c:"#475569",t:"Other resource"}
+};
+const kc = k => (KIND[k] || KIND.component).c;
+const base = p => String(p || "").split("/").pop();
+
+// ---------- indexes ----------
+D.entries.forEach((e, i) => { e.i = i; });
+const EDGES = D.edges || [];
+const OUT = {}, IN = {};
+EDGES.forEach(([a, b, l]) => { (OUT[a] = OUT[a] || []).push([b, l]); (IN[b] = IN[b] || []).push([a, l]); });
+const GROUP_OF = {};
+D.overview.nodes.forEach(g => g.members.forEach(m => { GROUP_OF[m] = g.id; }));
+const GROUP = Object.fromEntries(D.overview.nodes.map(g => [g.id, g]));
+const ENTRIES_BY_NODE = {};
+D.entries.forEach(e => e.flow.nodes.forEach(n => { (ENTRIES_BY_NODE[n] = ENTRIES_BY_NODE[n] || []).push(e.i); }));
+const entriesOfGroup = gid => {
+  const s = new Set();
+  (GROUP[gid] ? GROUP[gid].members : []).forEach(m => (ENTRIES_BY_NODE[m] || []).forEach(i => s.add(i)));
+  return [...s].sort((a, b) => a - b);
+};
+const handlerGroup = e => GROUP_OF[e.handler] || "(unresolved)";
+const MULTI = D.modules.length > 1;
+const gLabel = g => g ? (MULTI && g.module ? `${g.label} · ${g.module}` : g.label) : "(unresolved)";
+const entryLabel = e => `${e.method} ${e.path}`;
+
+// ---------- header + tabs ----------
+$("#title").textContent = D.project;
+$("#meta").innerHTML = `${esc(D.modules.map(m => m.name + " (" + m.kind_label + ")").join(" · "))} &nbsp;·&nbsp; generated ${esc(D.generated)} by ${esc(D.tool)} &nbsp;·&nbsp; <span class="mono">${esc(D.root)}</span>`;
+const TABS = [["overview","Overview"],["endpoints","Entry points"],["flows","Flows"],["envs","Environments"],["deps","Dependencies"],["prompt","Copilot prompt"]];
+$("#tabs").innerHTML = TABS.map(([k, t]) => `<button data-t="${k}">${t}</button>`).join("");
+$("#tabs").onclick = ev => { const t = ev.target.dataset.t; if (t) show(t); };
+function show(t) {
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.t === t));
+  document.querySelectorAll("main section").forEach(s => s.classList.toggle("on", s.id === "t-" + t));
+  if (location.hash.slice(1) !== t && !location.hash.startsWith("#" + t + ":")) history.replaceState(null, "", "#" + t);
+}
+
+// ---------- diagram renderer ----------
+const meas = document.createElement("canvas").getContext("2d");
+function tw(t, font) { meas.font = font; return meas.measureText(t).width; }
+function trunc(t, n) { t = String(t); return t.length > n ? t.slice(0, n - 1) + "…" : t; }
+
+function drawGraph(host, nodes, edges, opts) {
+  opts = opts || {};
+  host.innerHTML = "";
+  if (!nodes.length) { host.innerHTML = `<div class="empty">Nothing to draw.</div>`; return; }
+  const idx = new Map(nodes.map((n, i) => [n.id, i]));
+  const out = nodes.map(() => []), inn = nodes.map(() => []);
+  const E = [];
+  edges.forEach(([a, b, l]) => {
+    if (!idx.has(a) || !idx.has(b) || a === b) return;
+    const u = idx.get(a), v = idx.get(b);
+    if (E.some(x => x.u === u && x.v === v)) return;
+    E.push({u, v, l}); out[u].push(v); inn[v].push(u);
+  });
+  // back edges via DFS (roots first)
+  const st = new Array(nodes.length).fill(0), back = new Set(), order = [];
+  const dfs = u => { st[u] = 1; out[u].forEach(v => { if (st[v] === 1) back.add(u + ">" + v); else if (!st[v]) dfs(v); }); st[u] = 2; order.push(u); };
+  nodes.forEach((_, i) => { if (!inn[i].length && !st[i]) dfs(i); });
+  nodes.forEach((_, i) => { if (!st[i]) dfs(i); });
+  order.reverse();
+  const rank = new Array(nodes.length).fill(0);
+  order.forEach(u => out[u].forEach(v => { if (!back.has(u + ">" + v)) rank[v] = Math.max(rank[v], rank[u] + 1); }));
+  const layers = [];
+  order.forEach(i => { (layers[rank[i]] = layers[rank[i]] || []).push(i); });
+  for (let r = 0; r < layers.length; r++) layers[r] = layers[r] || [];
+  const pos = new Array(nodes.length);
+  layers.forEach(L => L.forEach((v, i) => { pos[v] = i; }));
+  const bary = (v, adj) => adj[v].length ? adj[v].reduce((s, u) => s + pos[u], 0) / adj[v].length : pos[v];
+  for (let it = 0; it < 8; it++) {
+    for (let r = 1; r < layers.length; r++) { const k = new Map(layers[r].map(v => [v, bary(v, inn)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
+    for (let r = layers.length - 2; r >= 0; r--) { const k = new Map(layers[r].map(v => [v, bary(v, out)])); layers[r].sort((a, b) => k.get(a) - k.get(b)); layers[r].forEach((v, i) => { pos[v] = i; }); }
+  }
+  const F1 = "600 13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif", F2 = "11.5px system-ui,-apple-system,Segoe UI,Roboto,sans-serif";
+  const H = 50, VG = 16, HG = 80, PAD = 24;
+  const W = nodes.map(n => Math.min(300, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)));
+  const colW = layers.map(L => Math.max(0, ...L.map(v => W[v])));
+  const colH = layers.map(L => L.length * (H + VG) - VG);
+  const maxH = Math.max(...colH);
+  const X = [], Y = [];
+  let x = PAD;
+  layers.forEach((L, r) => {
+    let y = PAD + (maxH - colH[r]) / 2;
+    L.forEach(v => { X[v] = x + (colW[r] - W[v]) / 2; Y[v] = y; y += H + VG; });
+    x += colW[r] + HG;
+  });
+  const width = x - HG + PAD, height = maxH + PAD * 2 + 30;
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" data-w="${width}" data-h="${height}">
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>`;
+  E.forEach((e, k) => {
+    const {u, v} = e; let d, lx, ly;
+    if (rank[v] > rank[u]) {
+      const x1 = X[u] + W[u], y1 = Y[u] + H / 2, x2 = X[v] - 2, y2 = Y[v] + H / 2, dx = Math.max(30, (x2 - x1) / 2);
+      d = `M${x1} ${y1}C${x1 + dx} ${y1},${x2 - dx} ${y2},${x2} ${y2}`; lx = (x1 + x2) / 2; ly = (y1 + y2) / 2 - 4;
+    } else {
+      const x1 = X[u] + W[u] / 2, y1 = Y[u] + H, x2 = X[v] + W[v] / 2, y2 = Y[v] + H + 2, dy = 40 + Math.abs(x1 - x2) / 6;
+      d = `M${x1} ${y1}C${x1} ${y1 + dy},${x2} ${y2 + dy},${x2} ${y2}`; lx = (x1 + x2) / 2; ly = Math.max(y1, y2) + dy * 0.75;
+    }
+    svg += `<path class="edge" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
+    if (e.l && opts.edgeLabels !== false) svg += `<text class="elbl" x="${lx}" y="${ly}" text-anchor="middle">${esc(trunc(e.l, 18))}</text>`;
+  });
+  nodes.forEach((n, i) => {
+    const c = kc(n.kind);
+    svg += `<g class="node${n.id === opts.selected ? " sel" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
+      <title>${esc(n.title || n.label)}</title>
+      <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"/>
+      <rect width="6" height="${H}" rx="3" fill="${c}"/>
+      <text x="16" y="21" style="font:${F1}" fill="var(--ink)">${esc(trunc(n.label, 40))}</text>
+      <text x="16" y="38" style="font:${F2}" fill="var(--muted)">${esc(trunc(n.sub || "", 46))}</text></g>`;
+  });
+  svg += "</svg>";
+  host.innerHTML = `<div class="zoom"><button class="btn" data-z="1.2">+</button><button class="btn" data-z="0.83">&minus;</button><button class="btn" data-z="0">fit</button></div>` + svg;
+  const s = host.querySelector("svg");
+  let scale = 1;
+  const apply = () => { s.setAttribute("width", width * scale); s.setAttribute("height", height * scale); };
+  host.querySelector(".zoom").onclick = ev => {
+    const z = parseFloat(ev.target.dataset.z); if (isNaN(z)) return;
+    scale = z === 0 ? Math.min(1, (host.clientWidth - 20) / width) : Math.max(0.3, Math.min(2.5, scale * z)); apply();
+  };
+  if (width > host.clientWidth - 20 && host.clientWidth > 200) { scale = Math.max(0.8, (host.clientWidth - 20) / width); apply(); }
+  s.querySelectorAll("g.node").forEach(g => {
+    const i = +g.dataset.i;
+    g.onclick = () => { s.querySelectorAll("g.node.sel").forEach(x => x.classList.remove("sel")); g.classList.add("sel"); opts.onClick && opts.onClick(nodes[i]); };
+    g.onmouseenter = () => s.querySelectorAll(`path.edge[data-u="${i}"],path.edge[data-v="${i}"]`).forEach(p => p.classList.add("hot"));
+    g.onmouseleave = () => s.querySelectorAll("path.edge.hot").forEach(p => p.classList.remove("hot"));
+  });
+}
+function legend(kinds) {
+  return `<div class="legend">${[...new Set(kinds)].map(k => `<span><i style="background:${kc(k)}"></i>${esc((KIND[k] || KIND.component).t)}</span>`).join("")}</div>`;
+}
+const loc = n => n && n.file ? `${n.file}${n.line ? ":" + n.line : ""}` : "";
+
+// ---------- drawer ----------
+function openDrawer(html) { $("#drawer-body").innerHTML = html; $("#drawer").classList.add("on"); }
+function closeDrawer() { $("#drawer").classList.remove("on"); }
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
+function copy(text, btn) {
+  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1200); } };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+  else fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); try { document.execCommand("copy"); } catch (e) {} t.remove(); done(); }
+window.copyLoc = (btn) => copy(btn.dataset.c, btn);
+const locBox = (file, line) => file ? `<div class="loc"><span class="mono" style="flex:1">${esc(file)}${line ? ":" + line : ""}</span><button class="btn" data-c="${esc(file + (line ? ":" + line : ""))}" onclick="copyLoc(this)">Copy path</button></div>` : `<div class="loc muted">Location not found in the source (library or generated code).</div>`;
+const entryLinks = list => list.length ? `<div class="links">${list.slice(0, 60).map(i => { const e = D.entries[i]; return `<a onclick="openFlow(${i})"><span class="m ${esc(e.method)}">${esc(e.method)}</span> ${esc(e.path)}</a>`; }).join("")}${list.length > 60 ? `<div class="muted small">+${list.length - 60} more</div>` : ""}</div>` : `<div class="muted small">None.</div>`;
+
+function showNode(id) {
+  const n = D.nodes[id];
+  if (!n) return;
+  const calls = (OUT[id] || []).map(([b, l]) => `<a onclick="showNode('${esc(b)}')">${esc(D.nodes[b].label)}${l ? ` <span class="tag">${esc(l)}</span>` : ""}</a>`).join("");
+  const callers = (IN[id] || []).map(([a]) => `<a onclick="showNode('${esc(a)}')">${esc(D.nodes[a].label)}</a>`).join("");
+  const g = GROUP_OF[id];
+  openDrawer(`
+    <div class="small muted">${esc((KIND[n.kind] || KIND.component).t)}${n.module ? " · module " + esc(n.module) : ""}</div>
+    <h2 style="margin:4px 0 6px;word-break:break-all">${esc(n.symbol || n.label)}</h2>
+    <h3>Where it is coded</h3>${locBox(n.file, n.line)}
+    ${n.detail ? `<div class="note">${esc(n.detail)}</div>` : ""}
+    ${(n.extra || []).map(x => `<h3>${esc(x.title)}</h3><div style="overflow:auto"><table>${x.cols.some(c => c) ? `<thead><tr>${x.cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>` : ""}<tbody>${x.rows.map(r => `<tr>${r.map((c, ci) => `<td class="${ci ? "v" : "mono small"}">${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`).join("")}
+    ${n.snippet ? `<h3>Code preview</h3><pre>${esc(n.snippet)}</pre>` : ""}
+    <h3>${n.kind === "stack" || n.kind === "module" || /^tf/.test(n.id.split(":")[1] || "") ? "Uses (references)" : "Calls"}</h3><div class="links">${calls || '<span class="muted small">Nothing traced from here.</span>'}</div>
+    <h3>${/:tf:/.test(n.id) ? "Used by" : "Called by"}</h3><div class="links">${callers || '<span class="muted small">Entry point or not traced.</span>'}</div>
+    <h3>Endpoints and routes that reach it</h3>${entryLinks(ENTRIES_BY_NODE[id] || [])}
+    ${g ? `<h3>Part of</h3><div class="links"><a onclick="openGroup('${esc(g)}')">${esc(GROUP[g].label)} — show its combined flow</a></div>` : ""}`);
+}
+window.showNode = showNode;
+
+function showGroup(gid) {
+  const g = GROUP[gid]; if (!g) return;
+  const members = g.members.map(m => D.nodes[m]).sort((a, b) => (a.line || 0) - (b.line || 0));
+  const files = [...new Set(members.map(m => m.file).filter(Boolean))];
+  openDrawer(`
+    <div class="small muted">${esc((KIND[g.kind] || KIND.component).t)}${g.module ? " · module " + esc(g.module) : ""}</div>
+    <h2 style="margin:4px 0 6px">${esc(g.label)}</h2>
+    <h3>Where it is coded</h3>${files.length ? files.map(f => { const first = members.find(m => m.file === f); return locBox(f, first && first.line); }).join("") : locBox(null)}
+    <h3>Members (${members.length})</h3><div class="links">${members.map(m => `<a onclick="showNode('${esc(m.id)}')">${esc(m.label)} <span class="muted small mono">${esc(loc(m) ? ":" + (m.line || "") : "")}</span></a>`).join("")}</div>
+    <h3>Endpoints and routes that pass through it</h3>${entryLinks(entriesOfGroup(gid))}
+    <p><button class="btn" onclick="openGroup('${esc(gid)}')">Show combined flow</button></p>`);
+}
+window.showGroup = showGroup;
+
+// ---------- overview ----------
+function renderOverview() {
+  const el = $("#t-overview");
+  const mods = D.modules.map(m => {
+    const CN = {REST: "endpoints", ROUTE: "routes", STACK: "root stacks", MODULE: "modules", "API GATEWAY": "API gateway routes", "LB RULE": "load balancer rules", KAFKA: "Kafka listeners", SCHEDULED: "scheduled jobs"};
+    const counts = Object.entries(m.counts || {}).map(([k, v]) => `<span class="chip">${v} ${esc(CN[k] || k.toLowerCase())}</span>`).join("");
+    const facts = Object.entries(m.facts || {}).filter(([k, v]) => v).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
+    return `<div class="card"><div class="small muted">${esc(m.kind_label)} · ${esc(m.rel === "." ? "project root" : m.rel)}</div>
+      <h2 style="margin:4px 0">${esc(m.name)}</h2>
+      ${m.description ? `<p style="margin:6px 0">${esc(m.description)}</p>` : ""}
+      ${m.readme ? `<p class="muted" style="margin:6px 0">${esc(m.readme)}</p>` : ""}
+      ${!m.description && !m.readme ? `<p class="muted small">No description or README found. Use the Copilot prompt tab for a summary.</p>` : ""}
+      <div class="chips">${(m.stack || []).map(s => `<span class="chip">${esc(s)}</span>`).join("")}</div>
+      <div class="chips">${counts}</div>
+      ${facts ? `<div class="kv" style="margin-top:8px">${facts}</div>` : ""}</div>`;
+  }).join("");
+  const envs = D.env.order.filter(e => e !== "default");
+  el.innerHTML = `<div class="grid">${mods}</div>
+    ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
+    <h2>Architecture</h2>
+    <p class="muted small" style="margin:0 0 6px">Each box is a class, page, Terraform stack/module or external system. Click a box that has entry points (controller, page, Terraform stack) to open its flow; click any other box to see where it is coded.</p>
+    <div class="toolbar"><input type="search" id="ov-q" placeholder="Show only boxes matching… (and their neighbours)">
+      ${MULTI ? `<select id="ov-m"><option value="">All modules</option>${D.modules.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>` : ""}
+      <span class="muted small" id="ov-n"></span></div>
+    ${legend(D.overview.nodes.map(n => n.kind))}
+    <div class="diagram" id="ov-diagram"></div>`;
+  $("#ov-q").oninput = drawOverview;
+  if ($("#ov-m")) $("#ov-m").onchange = drawOverview;
+  drawOverview();
+}
+function drawOverview() {
+  const q = ($("#ov-q").value || "").toLowerCase(), mod = $("#ov-m") ? $("#ov-m").value : "";
+  let keep = new Set(D.overview.nodes.filter(g => (!mod || g.module === mod) && (!q || g.label.toLowerCase().includes(q) || (g.file || "").toLowerCase().includes(q))).map(g => g.id));
+  if (q) { D.overview.edges.forEach(([a, b]) => { if (keep.has(a) && (!mod || GROUP[b].module === mod)) keep.add(b); }); D.overview.edges.forEach(([a, b]) => { if (keep.has(b) && GROUP[a] && (!mod || GROUP[a].module === mod) && D.overview.nodes.find(g => g.id === b && (g.label.toLowerCase().includes(q)))) keep.add(a); }); }
+  const tooMany = !q && !mod && keep.size > 150;
+  $("#ov-n").textContent = tooMany ? `${keep.size} boxes: showing the first 150. Type a name above to focus.` : `${keep.size} boxes`;
+  if (tooMany) keep = new Set([...keep].slice(0, 150));
+  const nodes = D.overview.nodes.filter(g => keep.has(g.id)).map(g => {
+    const n = entriesOfGroup(g.id).filter(i => handlerGroup(D.entries[i]) === g.id).length;
+    return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
+  });
+  const edges = D.overview.edges.filter(([a, b]) => keep.has(a) && keep.has(b)).map(([a, b, n]) => [a, b, n > 1 ? `${n} calls` : ""]);
+  drawGraph($("#ov-diagram"), nodes, edges, {edgeLabels: false, onClick: n => {
+    const hasEntries = D.entries.some(e => handlerGroup(e) === n.id);
+    if (hasEntries) openGroup(n.id); else showGroup(n.id);
+  }});
+}
+
+// ---------- endpoints ----------
+function renderEndpoints() {
+  const el = $("#t-endpoints");
+  const types = [...new Set(D.entries.map(e => e.type))];
+  el.innerHTML = `<div class="toolbar"><input type="search" id="ep-q" placeholder="Filter by path, method, handler, file…">
+    <select id="ep-t"><option value="">All types</option>${types.map(t => `<option>${esc(t)}</option>`).join("")}</select>
+    <select id="ep-m"><option value="">All modules</option>${D.modules.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>
+    <button class="btn" id="ep-copy">Copy as Markdown</button><span class="muted small" id="ep-n"></span></div>
+    <div class="note small">Paths are as declared in the code. For Spring Boot the deployed URL also has the context path per environment (see Environments). For Terraform, each root stack (where you run plan/apply) and each reusable module is an entry point.</div>
+    <div class="card" style="padding:0;overflow:auto"><table><thead><tr><th>Type</th><th>Method</th><th>Path</th><th>Handler</th><th>File</th><th>Steps</th><th>Module</th></tr></thead><tbody id="ep-body"></tbody></table></div>`;
+  const draw = () => {
+    const q = $("#ep-q").value.toLowerCase(), t = $("#ep-t").value, m = $("#ep-m").value;
+    const rows = D.entries.filter(e => (!t || e.type === t) && (!m || e.module === m) &&
+      (!q || [e.method, e.path, e.symbol, e.file, e.type].join(" ").toLowerCase().includes(q)));
+    $("#ep-n").textContent = `${rows.length} of ${D.entries.length}`;
+    $("#ep-body").innerHTML = rows.map(e => `<tr class="click" onclick="openFlow(${e.i})"><td>${esc(e.type)}</td><td><span class="m ${esc(e.method)}">${esc(e.method)}</span></td>
+      <td class="mono">${esc(e.path)}</td><td class="mono">${esc(e.symbol || "")}</td><td class="mono small">${esc(e.file)}:${e.line}</td><td>${e.flow.nodes.length}</td><td class="small">${esc(e.module)}</td></tr>`).join("") ||
+      `<tr><td colspan="7" class="empty">No entry points match.</td></tr>`;
+    el._rows = rows;
+  };
+  ["ep-q", "ep-t", "ep-m"].forEach(id => { $("#" + id).oninput = draw; });
+  $("#ep-copy").onclick = ev => copy("| Type | Method | Path | Handler | File |\n|---|---|---|---|---|\n" + el._rows.map(e => `| ${e.type} | ${e.method} | \`${e.path}\` | ${e.symbol || ""} | ${e.file}:${e.line} |`).join("\n"), ev.target);
+  draw();
+}
+
+// ---------- flows ----------
+let FLOW_STATE = {};
+function renderFlowsShell() {
+  $("#t-flows").innerHTML = `<div class="split">
+    <div><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
+    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-info"></div></div></div>`;
+  $("#fl-q").oninput = renderFlowList;
+  renderFlowList();
+}
+function renderFlowList() {
+  const q = ($("#fl-q").value || "").toLowerCase();
+  const groups = {};
+  D.entries.forEach(e => {
+    if (q && ![e.method, e.path, e.symbol, e.file].join(" ").toLowerCase().includes(q)) return;
+    (groups[handlerGroup(e)] = groups[handlerGroup(e)] || []).push(e);
+  });
+  $("#fl-list").innerHTML = Object.entries(groups).map(([g, es]) => `<div class="grp" onclick="openGroup('${esc(g)}')" title="Show combined flow">${esc(gLabel(GROUP[g]))} <span class="muted">(${es.length})</span></div>` +
+    es.map(e => `<div class="it${FLOW_STATE.entry === e.i ? " on" : ""}" onclick="openFlow(${e.i})"><span class="m ${esc(e.method)}">${esc(e.method)}</span><span class="p mono">${esc(e.path)}</span></div>`).join("")).join("") || `<div class="empty">No matches.</div>`;
+}
+function flowNodes(ids) {
+  return ids.map(id => { const n = D.nodes[id]; const where = n.file ? `${base(n.file)}${n.line ? ":" + n.line : ""}` : ""; return {id, label: n.label, kind: n.kind, sub: [where, n.hint].filter(Boolean).join(" · ") || (KIND[n.kind] || KIND.component).t, title: (loc(n) || n.label) + (n.hint ? "\n" + n.hint : "")}; });
+}
+let TRAIL = [];
+const ENTRY_OF_HANDLER = {};
+D.entries.forEach(e => { if (e.handler && (e.type === "STACK" || e.type === "MODULE")) ENTRY_OF_HANDLER[e.handler] = e.i; });
+function drill(i) { TRAIL.push(FLOW_STATE.entry); openFlow(i, true); }
+window.drill = drill;
+function openFlow(i, keepTrail) {
+  if (!keepTrail) TRAIL = [];
+  const e = D.entries[i];
+  FLOW_STATE = {entry: i, group: handlerGroup(e)};
+  show("flows"); closeDrawer();
+  history.replaceState(null, "", "#flows:" + i);
+  renderFlowList();
+  const g = GROUP[handlerGroup(e)];
+  const trailHtml = TRAIL.map((t, k) => `<a onclick="TRAIL=TRAIL.slice(0,${k});openFlow(${t},true)">${esc(D.entries[t].path)}</a> › `).join("");
+  $("#fl-crumbs").innerHTML = `<a onclick="show('overview')">Overview</a> › ` + (TRAIL.length ? trailHtml : (g && !ENTRY_OF_HANDLER[e.handler] && ENTRY_OF_HANDLER[e.handler] !== 0 ? `<a onclick="openGroup('${esc(g.id)}')">${esc(gLabel(g))}</a> › ` : "")) + `<b>${esc(entryLabel(e))}</b>`;
+  const info = Object.entries(e.info || {}).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
+  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span class="m ${esc(e.method)}">${esc(e.method)}</span><b class="mono" style="font-size:15px">${esc(e.path)}</b><span class="tag">${esc(e.type)}</span><span class="tag">${esc(e.module)}</span>
+      <span style="flex:1"></span><button class="btn" id="fl-mm">Copy as Mermaid</button><button class="btn" id="fl-tx">Copy as text</button></div>
+      <div class="kv" style="margin-top:8px"><div>Declared in</div><div class="mono">${esc(e.file)}:${e.line}</div><div>Handler</div><div class="mono">${esc(e.symbol || "")}</div>${info}</div></div>`;
+  const synth = !(e.type === "STACK" || e.type === "MODULE");
+  const nodes = (synth ? [{id: "__entry", label: entryLabel(e), kind: "entry", sub: `${e.type} · ${base(e.file)}:${e.line}`, title: `${e.file}:${e.line}`}] : []).concat(flowNodes(e.flow.nodes));
+  const edges = (e.handler && synth ? [["__entry", e.handler, ""]] : []).concat(e.flow.edges);
+  drawGraph($("#fl-diagram"), nodes, edges, {selected: synth ? null : e.handler, onClick: n => {
+    if (n.id === "__entry") return showEntry(i);
+    const sub = ENTRY_OF_HANDLER[n.id];
+    if (sub !== undefined && sub !== i) return drill(sub);
+    showNode(n.id);
+  }});
+  if (!synth) $("#fl-info").dataset.tf = "1";
+  $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
+  $("#fl-mm").onclick = ev => copy(mermaid(nodes, edges), ev.target);
+  $("#fl-tx").onclick = ev => copy(entryLabel(e) + "\n" + edges.map(([a, b, l]) => `  ${nodes.find(n => n.id === a).label} -> ${nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}`).join("\n"), ev.target);
+}
+window.openFlow = openFlow;
+function showEntry(i) {
+  const e = D.entries[i];
+  openDrawer(`<div class="small muted">Entry point · ${esc(e.type)}</div><h2 style="margin:4px 0 6px" class="mono">${esc(entryLabel(e))}</h2>
+    <h3>Where it is declared</h3>${locBox(e.file, e.line)}
+    <div class="kv">${Object.entries(e.info || {}).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>
+    ${e.handler && D.nodes[e.handler] ? `<h3>Handler</h3><div class="links"><a onclick="showNode('${esc(e.handler)}')">${esc(D.nodes[e.handler].label)}</a></div>` : ""}`);
+}
+function openGroup(gid) {
+  const g = GROUP[gid];
+  if (!g) return;
+  FLOW_STATE = {group: gid};
+  show("flows");
+  history.replaceState(null, "", "#flows:g:" + encodeURIComponent(gid));
+  renderFlowList();
+  const own = D.entries.filter(e => handlerGroup(e) === gid).map(e => e.i);
+  const list = own.length ? own : entriesOfGroup(gid);
+  $("#fl-crumbs").innerHTML = `<a onclick="show('overview')">Overview</a> › <b>${esc(gLabel(g))}</b> <span class="muted">(combined flow of ${list.length} entry point${list.length === 1 ? "" : "s"})</span>`;
+  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><b>${esc(g.label)}</b> <span class="tag">${esc((KIND[g.kind] || KIND.component).t)}</span>
+    <span class="muted small"> Purple boxes are entry points: click one to open its own flow. Click any other box to see where it is coded.</span>
+    <div style="margin-top:6px"><button class="btn" onclick="showGroup('${esc(gid)}')">Where is ${esc(g.label)} coded?</button></div></div>`;
+  const ids = new Set(), edges = [];
+  const nodes = [];
+  list.forEach(i => {
+    const e = D.entries[i];
+    if (!(e.type === "STACK" || e.type === "MODULE")) {
+      nodes.push({id: "__e" + i, label: entryLabel(e), kind: "entry", sub: `${e.type} · ${base(e.file)}:${e.line}`, title: `${e.file}:${e.line}`});
+      if (e.handler) edges.push(["__e" + i, e.handler, ""]);
+    }
+    e.flow.nodes.forEach(n => ids.add(n));
+    e.flow.edges.forEach(x => edges.push(x));
+  });
+  const all = nodes.concat(flowNodes([...ids]));
+  drawGraph($("#fl-diagram"), all, edges, {edgeLabels: list.length < 6, selected: null,
+    onClick: n => n.id.startsWith("__e") ? openFlow(+n.id.slice(3)) : (ENTRY_OF_HANDLER[n.id] !== undefined ? openFlow(ENTRY_OF_HANDLER[n.id]) : showNode(n.id))});
+  // highlight members of this group
+  $("#fl-diagram").querySelectorAll("g.node").forEach(gn => { const n = all[+gn.dataset.i]; if (g.members.includes(n.id)) gn.classList.add("sel"); });
+  $("#fl-info").innerHTML = legend(all.map(n => n.kind));
+}
+window.openGroup = openGroup;
+function mermaid(nodes, edges) {
+  const id = new Map(nodes.map((n, i) => [n.id, "n" + i]));
+  const q = s => String(s).replace(/"/g, "'");
+  return "flowchart LR\n" + nodes.map(n => `  ${id.get(n.id)}["${q(n.label)}<br/><small>${q(n.sub || "")}</small>"]`).join("\n") + "\n" +
+    edges.filter(([a, b]) => id.has(a) && id.has(b)).map(([a, b, l]) => `  ${id.get(a)} -->${l ? "|" + q(l) + "|" : ""} ${id.get(b)}`).join("\n");
+}
+
+// ---------- environments ----------
+function renderEnvs() {
+  const el = $("#t-envs");
+  const E = D.env, envs = E.order;
+  if (!E.families.length && !E.ci.length) { el.innerHTML = `<div class="empty">No configuration files or deploy environments found.</div>`; return; }
+  const cell = c => c ? `<td class="v${c.own ? "" : " inh"}" title="${c.own ? "set in this environment" : "inherited from default"}">${esc(c.v)}</td>` : `<td class="muted">–</td>`;
+  // key facts table
+  const rows = {};
+  envs.forEach(env => (E.facts[env] || []).forEach(f => {
+    const k = f.module + "|" + f.key;
+    rows[k] = rows[k] || {module: f.module, key: f.key, tag: f.tag, vals: {}};
+    rows[k].vals[env] = {v: f.value, own: f.own};
+  }));
+  const factRows = Object.values(rows).sort((a, b) => (a.module + a.tag + a.key).localeCompare(b.module + b.tag + b.key));
+  const ci = E.ci.length ? `<table><thead><tr><th>Environment</th><th>Deploy job</th><th>URL</th><th>When</th><th>GitLab name</th></tr></thead><tbody>
+    ${E.ci.map(c => `<tr><td><b>${esc(c.env)}</b></td><td class="mono">${esc(c.job)}</td><td class="v">${esc(c.url || "–")}</td><td>${esc(c.when || "auto")}</td><td class="mono small">${esc(c.name)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">No environment: blocks found in .gitlab-ci.yml.</p>`;
+  const useful = E.useful.length ? `<h3>URLs to try</h3><p class="muted small" style="margin:0 0 6px">Built from the deploy URL plus the context path of that environment. Variables like $CI_COMMIT_REF_SLUG are your branch name.</p>
+    <table><thead><tr><th>Environment</th><th>What</th><th>URL</th></tr></thead><tbody>${E.useful.map(u => `<tr><td>${esc(u.env)}</td><td>${esc(u.label)}</td><td class="v">${esc(u.url)}</td></tr>`).join("")}</tbody></table>` : "";
+  const ph = E.placeholders.length ? `<table><thead><tr><th>Variable</th><th>Default</th><th>Used by config key</th><th>Environments</th></tr></thead><tbody>
+    ${E.placeholders.map(p => `<tr><td class="mono"><b>${esc(p.name)}</b></td><td class="v">${esc(p.default == null ? "– (required)" : p.default)}</td><td class="mono small">${esc(p.used_by.join(", "))}</td><td class="small">${esc(p.envs.join(", "))}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">No \${...} placeholders found.</p>`;
+  const reads = D.modules.flatMap(m => (m.env_reads || []).map(r => ({...r, module: m.name})));
+  const readsT = reads.length ? `<table><thead><tr><th>Variable</th><th>Read in</th><th>Module</th></tr></thead><tbody>${reads.map(r => `<tr><td class="mono">${esc(r.name)}</td><td class="mono small">${esc(r.file)}:${r.line}</td><td class="small">${esc(r.module)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">None found.</p>`;
+  const fams = E.families.map((F, fi) => `<details class="fam"${fi < 2 ? " open" : ""}><summary>${esc(F.module)} · <span class="mono">${esc(F.family)}</span> <span class="muted small">(${F.keys.length} keys · ${F.envs.map(esc).join(", ")})</span></summary><div class="body">
+      <div class="small muted" style="margin-bottom:6px">Files: ${[...new Map(F.files.map(f => [f.path + f.env, f])).values()].map(f => `<span class="mono">${esc(f.path)}</span> → <b>${esc(f.env)}</b>`).join(" · ")}</div>
+      <table data-fam="${fi}"><thead><tr><th>Key</th>${F.envs.map(e => `<th>${esc(e)}</th>`).join("")}</tr></thead><tbody>
+      ${F.keys.map(k => { const vals = F.envs.map(e => (F.values[e] || {})[k]); const diff = new Set(vals.map(v => v ? v.v : "")).size > 1;
+        return `<tr data-k="${esc(k.toLowerCase())}" data-diff="${diff ? 1 : 0}"><td class="mono small">${esc(k)}${F.tags[k] ? `<span class="tag">${esc(F.tags[k])}</span>` : ""}</td>${vals.map(cell).join("")}</tr>`; }).join("")}
+      </tbody></table></div></details>`).join("");
+  el.innerHTML = `
+    <div class="chips">${envs.map(e => `<span class="chip"><b>${esc(e)}</b></span>`).join("")}</div>
+    <div class="note small">Italic grey values are inherited from the default file (application.yml, .env …); normal values are set in that environment's own file. Secrets are hidden.</div>
+    <h2>Where each environment runs</h2><div class="card">${ci}${useful}</div>
+    <h2>Key values by environment</h2><p class="muted small" style="margin:0 0 6px">URLs, hosts, context paths, ports and topics found in the configuration.</p>
+    <div class="card" style="padding:0;overflow:auto">${factRows.length ? `<table><thead><tr><th>Module</th><th>Key</th>${envs.map(e => `<th>${esc(e)}</th>`).join("")}</tr></thead><tbody>
+      ${factRows.map(r => `<tr><td class="small">${esc(r.module)}</td><td class="mono small">${esc(r.key)}<span class="tag">${esc(r.tag)}</span></td>${envs.map(e => cell(r.vals[e])).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">No URLs or hosts found.</div>`}</div>
+    <h2>Environment variables the project needs</h2><div class="card">
+      ${(E.tf_required || []).length ? `<h3 style="margin-top:0">Terraform inputs with no default</h3><p class="muted small" style="margin:0 0 6px">These must be given a value. When no .tfvars file sets one, it usually comes from a CI variable named TF_VAR_&lt;name&gt; or a -var flag.</p>
+        <table><thead><tr><th>Stack</th><th>Variable</th><th>Set in</th><th>Declared</th><th>Description</th></tr></thead><tbody>${E.tf_required.map(r => `<tr><td class="mono small">${esc(r.stack)}</td><td class="mono"><b>${esc(r.name)}</b>${r.sensitive ? '<span class="tag">sensitive</span>' : ""}</td><td class="v${r.set_in.length ? "" : " inh"}">${r.set_in.length ? esc(r.set_in.join(", ")) : "not in any .tfvars: expect TF_VAR_" + esc(r.name)}</td><td class="mono small">${esc(r.declared)}</td><td class="small">${esc(r.description)}</td></tr>`).join("")}</tbody></table>` : ""}
+      <h3${(E.tf_required || []).length ? "" : ' style="margin-top:0"'}>From \${...} placeholders in config</h3>${ph}<h3>Read directly in code</h3>${readsT}
+      ${Object.keys(E.ci_vars).length ? `<h3>Global CI variables (.gitlab-ci.yml)</h3><div class="kv">${Object.entries(E.ci_vars).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : ""}</div>
+    <h2>All configuration</h2>
+    <div class="toolbar"><input type="search" id="env-q" placeholder="Filter keys…"><label class="small"><input type="checkbox" id="env-diff"> only keys that differ between environments</label></div>
+    ${fams}`;
+  const filt = () => {
+    const q = $("#env-q").value.toLowerCase(), d = $("#env-diff").checked;
+    el.querySelectorAll("table[data-fam] tbody tr").forEach(tr => { tr.style.display = (!q || tr.dataset.k.includes(q)) && (!d || tr.dataset.diff === "1") ? "" : "none"; });
+  };
+  $("#env-q").oninput = filt; $("#env-diff").onchange = filt;
+}
+
+// ---------- dependencies ----------
+function renderDeps() {
+  $("#t-deps").innerHTML = `<div class="toolbar"><input type="search" id="dp-q" placeholder="Filter dependencies…"></div>` + D.modules.map((m, mi) => `
+    <h2>${esc(m.name)} <span class="muted small">${esc(m.kind_label)} · ${(m.deps || []).length} declared</span></h2>
+    <div class="card" style="padding:0;overflow:auto"><table data-dp="${mi}"><thead><tr><th>Name</th><th>Version</th><th>Scope</th></tr></thead><tbody>
+    ${(m.deps || []).map(d => `<tr data-k="${esc((d.name + " " + d.version).toLowerCase())}"><td class="mono">${esc(d.name)}</td><td class="mono">${esc(d.version)}</td><td class="small">${esc(d.scope)}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">None found.</td></tr>`}</tbody></table></div>`).join("");
+  $("#dp-q").oninput = () => { const q = $("#dp-q").value.toLowerCase(); document.querySelectorAll("table[data-dp] tbody tr").forEach(tr => { tr.style.display = !q || (tr.dataset.k || "").includes(q) ? "" : "none"; }); };
+}
+
+// ---------- prompt ----------
+function renderPrompt() {
+  $("#t-prompt").innerHTML = `<div class="note">The scanner extracts facts but can't explain the business purpose. Paste this prompt into Copilot (or any assistant) for a plain-English summary built only from these facts, so it can't guess.</div>
+    <div class="toolbar"><button class="btn" id="pr-copy">Copy prompt</button><span class="muted small">${D.prompt.length.toLocaleString()} characters</span></div>
+    <textarea readonly id="pr-text"></textarea>`;
+  $("#pr-text").value = D.prompt;
+  $("#pr-copy").onclick = ev => copy(D.prompt, ev.target);
+}
+
+renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderDeps(); renderPrompt();
+const h = location.hash.slice(1);
+if (h.startsWith("flows:g:")) openGroup(decodeURIComponent(h.slice(8)));
+else if (h.startsWith("flows:")) openFlow(+h.slice(6));
+else show(TABS.some(t => t[0] === h) ? h : "overview");
+
+</script>
+</body>
+</html>
+'''
+
+
+def render_html(data):
+    tpl = HTML_TEMPLATE
+    if tpl is None:
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "template.html")
+        tpl = read(here)
+    payload = json.dumps(data, ensure_ascii=False, default=list).replace("</", "<\\/")
+    title = re.sub(r"[<>&\"]", "", data["project"])
+    return tpl.replace("__TITLE__", title).replace("__DATA__", payload)
+
+
+def main():
+    global USE_COLOR
+    sys.setrecursionlimit(20000)
+    ap = argparse.ArgumentParser(description="Map a Spring Boot / React / Go project into one offline HTML page.")
+    ap.add_argument("project", nargs="?", default=".", help="project folder (default: current folder)")
+    ap.add_argument("-o", "--output", help="HTML file to write (default: projmap-<project>.html in the current folder)")
+    ap.add_argument("--json", help="also write the raw data as JSON")
+    ap.add_argument("--open", action="store_true", help="open the page in your browser when done")
+    ap.add_argument("--no-color", action="store_true")
+    args = ap.parse_args()
+    if args.no_color:
+        USE_COLOR = False
+    if os.name == "nt":
+        os.system("")
+    root = os.path.abspath(args.project)
+    if not os.path.isdir(root):
+        print(f"Not a folder: {root}")
+        sys.exit(2)
+    print(_c("1;36", f"projmap {VERSION}  |  {root}"))
+    data = analyze(root)
+    phase(6, 6, "Write the report", "One self-contained HTML page; works offline, nothing is uploaded.")
+    safe = re.sub(r"[^\w.-]", "_", data["project"])
+    out = args.output or f"projmap-{safe}.html"
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(render_html(data))
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, default=list)
+        say(f"JSON: {os.path.abspath(args.json)}")
+    say(_c("32", f"Report: {os.path.abspath(out)}"))
+    say("Open it in your browser. Start on Overview, click a box to drill into its flow.")
+    if args.open:
+        webbrowser.open("file://" + os.path.abspath(out))
+
+
+if __name__ == "__main__":
+    main()

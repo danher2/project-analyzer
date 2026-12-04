@@ -1,0 +1,23 @@
+stages: [build, deploy]
+variables:
+  APP_NAME: orders-service
+  DOCKER_REGISTRY: registry.acme.internal
+.deploy_template: &deploy
+  stage: deploy
+  script: ./deploy.sh
+deploy_review:
+  <<: *deploy
+  environment:
+    name: review/$CI_COMMIT_REF_SLUG
+    url: https://orders-$CI_COMMIT_REF_SLUG.review.acme.internal
+deploy_test:
+  <<: *deploy
+  environment:
+    name: test
+    url: https://orders.test.acme.internal
+deploy_prod:
+  <<: *deploy
+  environment:
+    name: production
+    url: https://orders.acme.com
+  when: manual
