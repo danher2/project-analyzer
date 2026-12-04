@@ -1,0 +1,24 @@
+include:
+  - component: $CI_SERVER_FQDN/acme/ci-templates/node-app@2
+    inputs:
+      app_name: event-admin-ui
+      deploy_target: webhost
+      node_version: "24"
+  - local: ci/cypress.yml
+
+stages:
+  - build
+  - test
+  - review_deploy
+  - test_deploy
+  - stage_deploy
+  - prod_deploy
+  - promote
+  - approval
+
+variables:
+  WEBHOST_DOMAIN: apps
+  PROD_DOMAIN: apps
+  BASE_ROUTE: /event-admin
+  TEST_PLAN_ID: "00000"
+  DEPLOY_TOKEN: $VAULT_DEPLOY_TOKEN

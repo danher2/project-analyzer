@@ -15,3 +15,9 @@ dependencies {
     runtimeOnly 'org.postgresql:postgresql:42.7.3'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
 }
+
+bootRun {
+    systemProperty "spring.profiles.active", "local"
+    environment "DB_PASSWORD", "fake-local-default"
+    jvmArgs = ["-Xmx512m", "-Dserver.port=8080"]
+}

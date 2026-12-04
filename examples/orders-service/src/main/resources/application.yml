@@ -19,6 +19,8 @@ app:
 clients:
   inventory:
     url: http://localhost:8081
+  pricing:
+    url: http://localhost:8082
 management:
   endpoints:
     web:

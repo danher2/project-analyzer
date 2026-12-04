@@ -1,0 +1,33 @@
+.cypress_base: &cypress
+  image: registry.acme.internal/cypress/included:15.17.0
+  script:
+    - npm ci
+    - npm run test:functional -- --env baseUrl=$APP_URL
+  artifacts:
+    paths: [cypress/videos, cypress/screenshots]
+    when: always
+
+cypress:review:
+  <<: *cypress
+  stage: review_deploy
+  needs: ["deploy:webhost:review"]
+  variables:
+    APP_URL: https://apps.review.acme.internal/event-admin
+
+cypress:test:
+  <<: *cypress
+  stage: test_deploy
+  needs:
+    - job: deploy:webhost:test
+  variables:
+    APP_URL: https://apps.test.acme.internal/event-admin
+
+cypress:stage:
+  extends: .cypress_base
+  stage: stage_deploy
+  needs: ["deploy:webhost:stage"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+  variables:
+    APP_URL: https://apps.stage.acme.internal/event-admin

@@ -7,6 +7,7 @@ public class OrderServiceImpl implements OrderService {
     private final OrderRepository orderRepository;
     private final InventoryClient inventoryClient;
     private final OrderEventPublisher eventPublisher;
+    private final PricingClient pricingClient;
 
     @Override
     public List<OrderDto> findAll(String status) {
@@ -22,6 +23,7 @@ public class OrderServiceImpl implements OrderService {
     @Transactional
     public OrderDto create(CreateOrderRequest request) {
         validateStock(request);
+        pricingClient.priceFor(request.items().get(0).sku());
         Order saved = orderRepository.save(new Order(request));
         eventPublisher.publishCreated(saved);
         return toDto(saved);

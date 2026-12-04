@@ -5,12 +5,15 @@ projmap.py - map a project so you understand it before you touch it.
 Reads Spring Boot (Java/Kotlin), React (React Router / Next.js), Go and Terraform projects
 and writes ONE offline HTML page with:
 
-  Overview      what the project is, stack, ports, a clickable architecture diagram
+  Overview      what the project is, stack, ports, every command explained ("How to run it"),
+                and a clickable architecture diagram
   Endpoints     every REST endpoint / UI route / Kafka listener / scheduled job
   Flows         one diagram per endpoint: controller -> service -> repository -> DB / HTTP / Kafka;
                 for Terraform: root stack -> module calls -> module code -> resources (click to drill down)
   Environments  every environment (review, test, prod, ...) side by side: URLs, context
                 paths, ports, env vars, deploy URLs from .gitlab-ci.yml (secrets hidden)
+  Pipeline      .gitlab-ci.yml stages and jobs (including what comes from includes/components),
+                and the Dockerfile (base images, ports, start command)
   Dependencies  declared libraries and versions
 
 No AI and no network: it reads the source and config files with fixed patterns.
@@ -33,7 +36,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -435,7 +438,7 @@ def parse_yaml(text):
             indent += 2
         if not content:
             continue
-        m = re.match(r'^("[^"]*"|\'[^\']*\'|[^\s"\'\[\]{},#][^:]*?|<<)\s*:(?:\s+(.*)|$)', content)
+        m = re.match(r'^("[^"]*"|\'[^\']*\'|<<|[^\s"\'\[\]{},#](?:[^:]|:(?!\s|$))*?)\s*:(?:\s+(.*)|$)', content)
         if m:
             key = m.group(1).strip().strip("\"'")
             val = (m.group(2) or "").strip()
@@ -800,6 +803,8 @@ class SpringAnalyzer:
         self.m = model
         self.cfg = cfg
         self.classes = {}
+        self.wrappers = []
+        self.node_meth = {}
         self.db_label = "Database"
         url = cfg.get("spring.datasource.url", "")
         mdb = re.match(r"jdbc:(\w+)", url)
@@ -819,6 +824,7 @@ class SpringAnalyzer:
                 for meth in meths:
                     if meth["body"]:
                         self.calls(c, meth)
+        self.resolve_wrappers()
         self.entries()
 
     def parse_file(self, path):
@@ -860,7 +866,7 @@ class SpringAnalyzer:
             if mrepo:
                 c["entity"] = mrepo.group(2)
             c["kind"] = self._kind(c)
-            if c["kind"] == "client":
+            if c["kind"] == "client" and "FeignClient" in anns:
                 fa = anns.get("FeignClient", "")
                 c["feign"] = {"name": (ann_strings(fa, "name", "value") or [name])[0],
                               "url": (ann_strings(fa, "url") or [""])[0]}
@@ -990,6 +996,7 @@ class SpringAnalyzer:
 
     def calls(self, c, meth):
         src_id = self.mnode(c, meth["name"])
+        self.node_meth[src_id] = (c, meth)
         bs, be = meth["body"]
         bm, bsrc = c["m"][bs:be], c["s"][bs:be]
         for cm in re.finditer(r"(?<![\w.])(?:this\.)?(\w+)\s*\.\s*(\w+)\s*\(", bm):
@@ -998,7 +1005,7 @@ class SpringAnalyzer:
             if var in c["fields"]:
                 typ = c["fields"][var]
                 if typ in EXTERNAL_TYPES:
-                    self.external(c, src_id, EXTERNAL_TYPES[typ], typ, called, args, bsrc, cm.start())
+                    self.external(c, src_id, EXTERNAL_TYPES[typ], typ, called, args, bsrc, cm.start(), meth)
                     continue
                 target = self.impl_of(typ)
                 if target:
@@ -1056,15 +1063,18 @@ class SpringAnalyzer:
                            + (f"  [config: {f['url']}]" if f["url"].startswith("${") else ""))
         self.m.edge(src_id, nid, verb)
 
-    def external(self, c, src_id, kind, typ, called, args, bsrc, pos):
+    def external(self, c, src_id, kind, typ, called, args, bsrc, pos, meth=None):
         arg = first_arg(args)
+        pnames = self.param_names(c, meth) if meth else []
         def val(a):
             a = a.strip()
-            if a[:1] in "\"'":
+            if a[:1] in "\"'" and a[-1:] == a[:1]:
                 return a.strip("\"'"), None
             if a in c["values"]:
                 key = c["values"][a]
                 return resolve_placeholders("${%s}" % key, self.cfg), key
+            if "+" in a or a in pnames:
+                return self.java_url(c, a), None
             return a, None
         if kind == "kafka" and called in ("send", "sendDefault", "executeInTransaction"):
             topic, key = val(arg)
@@ -1086,6 +1096,10 @@ class SpringAnalyzer:
                     verb = mv.group(1) if mv else "HTTP"
                 url, key = val(arg)
             nid = f"{self.module}:http:{verb}:{url}"
+            used = [p for p in pnames if "{%s}" % p in (url or "")]
+            if used:
+                self.wrappers.append({"src": src_id, "cls": c["name"], "name": meth["name"], "idx": pnames.index(used[0]),
+                                      "param": used[0], "verb": verb, "url": url, "generic": nid})
             host = re.match(r"https?://[^/]+", url or "")
             self.m.node(nid, f"HTTP {verb} {url}", "http", group=host.group(0) if host else "External HTTP",
                         module=self.module, detail=f"{typ}.{called}" + (f"; URL from config key {key}" if key else ""))
@@ -1104,6 +1118,60 @@ class SpringAnalyzer:
             self.m.node(nid, f"{typ}: {target[:50]}", "queue" if kind in ("rabbit", "jms", "sqs", "sns") else "http",
                         group=typ, module=self.module, detail=f"{typ}.{called}(...)")
             self.m.edge(src_id, nid, called)
+
+    @staticmethod
+    def param_names(c, meth):
+        out = []
+        for p in split_args(meth["params"] + ")"):
+            p = re.sub(r"@\w+(\([^)]*\))?", "", p).strip()
+            if c["lang"] == "kt":
+                m = re.match(r"(?:va[lr]\s+)?(\w+)\s*:", p)
+            else:
+                m = re.search(r"(\w+)\s*$", p)
+            if m:
+                out.append(m.group(1))
+        return out
+
+    def java_url(self, c, expr):
+        """baseUrl + "/x/" + id  ->  http://host/x/{id} (fields with @Value resolve from config)."""
+        out = ""
+        for part in split_args(expr.replace("+", ",") + ")"):
+            part = part.strip()
+            if part[:1] == '"':
+                out += part.strip('"')
+            elif part in c["values"]:
+                out += resolve_placeholders("${%s}" % c["values"][part], self.cfg)
+            elif part:
+                out += "{%s}" % re.sub(r"\(.*", "", part).split(".")[-1]
+        return out
+
+    def resolve_wrappers(self):
+        """get("/api/x/" + sku) where get() builds the URL from its parameter -> concrete call."""
+        for w in self.wrappers:
+            callers = {a for (a, b) in list(self.m.edges) if b == w["src"]}
+            done = False
+            for cid in callers:
+                cm_ = self.node_meth.get(cid)
+                if not cm_:
+                    continue
+                c, meth = cm_
+                bs, be = meth["body"]
+                bm, bsrc = c["m"][bs:be], c["s"][bs:be]
+                for cm in re.finditer(r"(?<![\w])(?:[\w.]+\.)?%s\s*\(" % re.escape(w["name"]), bm):
+                    args = split_args(bsrc[cm.end():cm.end() + 500])
+                    if len(args) <= w["idx"] or '"' not in args[w["idx"]]:
+                        continue
+                    url = w["url"].replace("{%s}" % w["param"], self.java_url(c, args[w["idx"]]))
+                    nid = f"{self.module}:http:{w['verb']}:{url}"
+                    host = re.match(r"https?://[^/]+", url)
+                    line = c["L"].at(bs + cm.start())
+                    self.m.node(nid, f"HTTP {w['verb']} {url}", "http", c["file"], line,
+                                group=host.group(0) if host else "External HTTP", module=self.module,
+                                detail=f"called from {c['file']}:{line}, sent through {w['cls']}.{w['name']}()", hint=f"via {w['name']}()")
+                    self.m.edge(cid, nid, w["verb"])
+                    done = True
+            if done:
+                self.m.edges.pop((w["src"], w["generic"]), None)
 
     # ---------------- entry points ----------------
     def entries(self):
@@ -1202,6 +1270,8 @@ class GoAnalyzer:
         self.pkgs = set()
         self.frameworks = set()
         self.port = None
+        self.wrappers = []
+        self.node_info = {}
 
     def run(self):
         for path in walk(self.root, (".go",)):
@@ -1211,6 +1281,7 @@ class GoAnalyzer:
         mounts = self.find_mounts()
         for f in self.files:
             self.routes(f, mounts)
+        self.resolve_wrappers()
         return self
 
     # ---------------- index ----------------
@@ -1313,10 +1384,42 @@ class GoAnalyzer:
                     group=typ or f"package {pkg}", module=self.module, symbol=label,
                     snippet=snippet_of(f["src"], info["start"], info["body"][1] + 1),
                     detail=f"package {pkg}" + (f", method on {typ}" if typ else ", function"))
+        self.node_info[nid] = info
         if nid not in getattr(self, "_done", set()):
             self._done = getattr(self, "_done", set()) | {nid}
             self.calls(info, nid)
         return nid
+
+    def resolve_wrappers(self):
+        """n.post(ctx, "/api/x") where post() builds the URL from its parameter -> concrete call."""
+        for w in self.wrappers:
+            callers = {a for (a, b) in list(self.m.edges) if b == w["src"]}
+            done = False
+            for cid in callers:
+                ci = self.node_info.get(cid)
+                if not ci:
+                    continue
+                f = ci["file"]
+                bs, be = ci["body"]
+                bm, bsrc = f["m"][bs:be], f["s"][bs:be]
+                for cm in re.finditer(r"(?<![\w])(?:\w+\.)?%s\s*\(" % re.escape(w["name"]), bm):
+                    args = split_args(bsrc[cm.end():cm.end() + 500])
+                    if len(args) <= w["idx"]:
+                        continue
+                    a = args[w["idx"]]
+                    if '"' not in a and "`" not in a:
+                        continue
+                    url = go_url(w["expr"]).replace("{%s}" % w["param"], go_url(a))
+                    nid = f"{self.module}:http:{w['verb']}:{url}"
+                    host = re.match(r"https?://[^/]+|\{[^}]+\}", url)
+                    line = f["L"].at(bs + cm.start())
+                    self.m.node(nid, f"HTTP {w['verb']} {url}", "http", f["rel"], line,
+                                group=host.group(0) if host else "External HTTP", module=self.module,
+                                detail=f"called from {f['rel']}:{line}, sent through {w['name']}()", hint=f"via {w['name']}()")
+                    self.m.edge(cid, nid, w["verb"])
+                    done = True
+            if done:
+                self.m.edges.pop((w["src"], w["generic"]), None)
 
     def method_on(self, typ, name, prefer_pkg=None):
         """Key of method `name` on type `typ` (or on an implementation if typ is an interface)."""
@@ -1367,9 +1470,9 @@ class GoAnalyzer:
             key = (pkg, "", name)
             if key in self.funcs and name != info["name"]:
                 self.m.edge(src_id, self.fnode(key))
-        self.externals(f, bm, bsrc, src_id)
+        self.externals(f, bm, bsrc, src_id, info)
 
-    def externals(self, f, bm, bsrc, src_id):
+    def externals(self, f, bm, bsrc, src_id, info=None):
         for em in re.finditer(r"\.(Query|QueryRow|Exec|QueryContext|QueryRowContext|ExecContext|Select|"
                               r"Get|NamedExec|NamedQuery|Raw|QueryxContext|Queryx|SelectContext|GetContext)\s*\(", bm):
             args = bsrc[em.end():em.end() + 600]
@@ -1392,25 +1495,33 @@ class GoAnalyzer:
             self.m.node(nid, f"{table} (gorm)", "db", group="Database", module=self.module, detail="GORM model/table")
             self.m.edge(src_id, nid)
         for em in re.finditer(r"http\.(Get|Post|Head|PostForm)\(\s*", bm):
-            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]))
+            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]), info)
         for em in re.finditer(r"http\.NewRequest(?:WithContext)?\(\s*", bm):
             parts = split_args(bsrc[em.end():em.end() + 400])
             if "ctx" in parts[0].lower() or "context" in parts[0].lower():
                 parts = parts[1:]
             if len(parts) >= 2:
                 verb = re.sub(r"^http\.Method", "", parts[0]).strip('"').upper()
-                self._http(src_id, verb, parts[1])
+                self._http(src_id, verb, parts[1], info)
         for em in re.finditer(r"\.R\(\)[\s\S]{0,200}?\.(Get|Post|Put|Delete|Patch)\(\s*", bm):
-            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]))
+            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]), info)
         for em in re.finditer(r"\bTopic:\s*([^,}\n]+)", bsrc):
             t = em.group(1).strip().strip('"')
             nid = f"{self.module}:kafka:{t}"
             self.m.node(nid, f"Kafka: {t}", "queue", group="Kafka", module=self.module, detail=f"topic {t}")
             self.m.edge(src_id, nid, "publish")
 
-    def _http(self, src_id, verb, expr):
+    def _http(self, src_id, verb, expr, info=None):
         url = go_url(expr)
         nid = f"{self.module}:http:{verb}:{url}"
+        if info:
+            names = list(info["params"])
+            idents = re.findall(r"(?<![\w.])(\w+)(?![\w(])", re.sub(r'"[^"]*"|`[^`]*`', "", expr))
+            for idx, pn in enumerate(names):
+                if pn in idents:
+                    self.wrappers.append({"src": src_id, "name": info["name"], "idx": idx, "param": pn,
+                                          "verb": verb, "expr": expr, "generic": nid})
+                    break
         host = re.match(r"https?://[^/]+", url)
         base = re.match(r"\{(\w+)\}", url)
         grp = host.group(0) if host else (f"{{{base.group(1)}}}" if base else "External HTTP")
@@ -1617,6 +1728,7 @@ class ReactAnalyzer:
             if re.search(r"\.(test|spec|stories|cy|d)\.[jt]sx?$", low):
                 continue
             self.parse(path)
+        self.resolve_wrappers()
         for f in self.files.values():
             self.jsx_routes(f)
             self.object_routes(f)
@@ -1658,32 +1770,102 @@ class ReactAnalyzer:
             (r"\bfetch\(\s*", None),
             (rf"\b{HTTP_OBJ}\.(get|post|put|delete|patch|head)\s*(?:<[^>()]*>)?\(\s*", 1),
         ]
+        f["env_consts"] = {cm.group(1): cm.group(2) for cm in re.finditer(
+            r"(?:const|let|var)\s+(\w+)\s*=\s*(?:process\.env|import\.meta\.env)\.(\w+)", s)}
+        f["wrappers"] = []
+        defs = [(dm.start(), dm.group(1) or dm.group(3), dm.group(2) if dm.group(1) else (dm.group(4) if dm.group(4) is not None else dm.group(5)))
+                for dm in re.finditer(r"(?:async\s+)?function\s*\*?\s*(\w+)\s*\(([^)]*)\)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*=>", m)]
         for rx, vg in pats:
             for hm in re.finditer(rx, m):
                 arg = first_arg(s[hm.end():hm.end() + 500])
+                raw = None
                 if not arg or arg[0] not in "`'\"":
-                    if not re.match(r"[\w.]+$", arg or ""):
+                    if not re.match(r"[\w.]+(\s*\+\s*[\w.'\"`/]+)*$", arg or ""):
                         continue
-                    url = "{%s}" % arg.split(".")[-1]
+                    raw = "".join(x.strip("'\"`") if x.strip()[:1] in "'\"`" else "${%s}" % x.strip() for x in arg.split("+"))
                 else:
-                    url = js_url(arg[1:-1] if arg[-1] == arg[0] else arg[1:])
+                    raw = arg[1:-1] if arg[-1] == arg[0] else arg[1:]
                 if vg:
                     verb = hm.group(vg).upper()
                 else:
                     mm = re.search(r"method\s*:\s*['\"](\w+)", s[hm.end():hm.end() + 400])
                     verb = mm.group(1).upper() if mm else "GET"
-                f["http"].append((verb, url, L.at(hm.start())))
+                enclosing = [x for x in defs if x[0] < hm.start()]
+                generic = False
+                if enclosing:
+                    _, fname, params = enclosing[-1]
+                    names = [re.match(r"\s*(?:\.\.\.)?\s*(\w+)", x).group(1) for x in (params or "").split(",") if re.match(r"\s*(?:\.\.\.)?\s*\w", x)]
+                    for idx, pn in enumerate(names):
+                        if re.search(r"\$\{\s*%s\s*\}" % re.escape(pn), raw):
+                            f["wrappers"].append({"name": fname, "idx": idx, "param": pn, "verb": verb, "raw": raw,
+                                                  "line": L.at(hm.start())})
+                            generic = True
+                            break
+                url = self.pretty_url(f, raw)
+                f["http"].append((verb, url, L.at(hm.start()), "", generic))
         for hm in re.finditer(r"\bquery\s*:\s*\(?[\w\s,{}]*\)?\s*=>\s*(?:\(\s*\{\s*url\s*:\s*)?([`'\"])", s):
             q = hm.group(1)
             e = s.find(q, hm.end())
             body = s[hm.end():e]
             mm = re.search(r"method\s*:\s*['\"](\w+)", s[e:e + 200])
-            f["http"].append(((mm.group(1).upper() if mm else "GET"), js_url(body), L.at(hm.start())))
+            f["http"].append(((mm.group(1).upper() if mm else "GET"), js_url(body), L.at(hm.start()), "", False))
         for bm in re.finditer(r"baseURL\s*:\s*([^,}\n]+)", s):
             self.base_urls.append((bm.group(1).strip(), f["rel"]))
         for em in re.finditer(r"(?:process\.env|import\.meta\.env)\.([A-Z_][A-Z0-9_]*)", s):
             self.env_reads.append((em.group(1), f["rel"], L.at(em.start())))
         self.files[path] = f
+
+    def pretty_url(self, f, raw):
+        """Template URL -> readable form; consts read from env vars show the env var name."""
+        out = raw
+        for const, env in f.get("env_consts", {}).items():
+            out = re.sub(r"\$\{\s*%s\s*\}" % re.escape(const), "${%s}" % env, out)
+        out = re.sub(r"\$\{\s*(\w+)\s*\}(?=.)", lambda mm: "${%s}" % mm.group(1), out)
+        url = js_url(out)
+        return url
+
+    def resolve_wrappers(self):
+        """Calls like pollingServiceCaller('/api/x') -> concrete HTTP calls in the caller's file."""
+        self.resolved_wrappers = set()
+        by_file = {p: f["wrappers"] for p, f in self.files.items() if f.get("wrappers")}
+        if not by_file:
+            return
+        for path, f in self.files.items():
+            targets = []
+            for name, tgt in f["imports"].items():
+                for w in by_file.get(tgt, []):
+                    if w["name"] == name:
+                        targets.append((name, w, tgt))
+            for w in by_file.get(path, []):
+                targets.append((w["name"], w, path))
+            for name, w, wfile in targets:
+                for cm in re.finditer(r"(?<![\w.])%s\s*\(" % re.escape(name), f["m"]):
+                    pre = f["m"][max(0, cm.start() - 20):cm.start()]
+                    if re.search(r"function\s*$", pre):
+                        continue
+                    args = split_args(f["s"][cm.end():cm.end() + 600])
+                    if len(args) <= w["idx"]:
+                        continue
+                    a = args[w["idx"]].strip()
+                    if not a or a[0] not in "'\"`":
+                        continue
+                    lit = a[1:-1]
+                    filled = re.sub(r"\$\{\s*%s\s*\}" % re.escape(w["param"]), lambda _: lit, w["raw"])
+                    url = self.pretty_url(self.files[wfile], filled)
+                    via = f"{name}() in {rel(self.proot, wfile)}:{w['line']}"
+                    f["http"].append((w["verb"], url, f["L"].at(cm.start()), via, False))
+                    self.resolved_wrappers.add((wfile, name))
+                    f.setdefault("uses_wrapper", set()).add(wfile)
+        self.__dict__.pop("_reach", None)
+
+    def is_component(self, path):
+        f = self.files.get(path)
+        if not f:
+            return False
+        low = path.replace("\\", "/").lower()
+        if re.search(r"/(api|apis|services?|clients?|http|store|slices?|utils?|helpers?|constants?|config)/", low):
+            return False
+        return bool(re.search(r"<[A-Za-z][\w.]*[\s/>]", f["m"]))
 
     def resolve(self, d, spec):
         if spec.startswith("."):
@@ -1841,22 +2023,40 @@ class ReactAnalyzer:
             return nid
         seen = seen or set()
         seen.add(path)
-        for verb, url, line in f["http"]:
+        for verb, url, line, via, generic in self.eff_http(path):
             full = url
             if not re.match(r"(https?://|\{)", url) and self.base_urls:
                 full = "{%s}%s" % (js_url(self.base_urls[0][0]).strip("{}").split(".")[-1].strip("`'\" "), url if url.startswith("/") else "/" + url)
             hid = f"{self.module}:http:{verb}:{full}"
             host = re.match(r"https?://[^/]+|\{[^}]+\}", full)
             self.m.node(hid, f"{verb} {full}", "http", r, line, group=host.group(0) if host else "API (relative)",
-                        module=self.module, detail=f"called from {r}:{line}")
+                        module=self.module, detail=f"called from {r}:{line}" + (f", sent through {via}" if via else "")
+                        + (". The path is filled in by each caller; see the pages that use it." if generic else ""),
+                        hint=f"via {via.split('(')[0]}()" if via else "")
             self.m.edge(nid, hid, verb)
         if depth < 5:
+            shown = 0
             for dep in sorted(f["deps"]):
                 if dep in seen or dep not in self.files:
                     continue
-                if self.reaches_http(dep, set()):
-                    self.m.edge(nid, self.mod_node(dep, depth=depth + 1, seen=seen))
+                wrapper = dep in f.get("uses_wrapper", ())
+                if self.reaches_http(dep, set()) or wrapper:
+                    self.m.edge(nid, self.mod_node(dep, depth=depth + 1, seen=seen), "calls" if wrapper else "")
+                elif depth <= 1 and shown < 8 and self.is_component(dep):
+                    shown += 1
+                    self.m.edge(nid, self.mod_node(dep, depth=depth + 1, seen=seen), "renders")
         return nid
+
+    def eff_http(self, path):
+        """HTTP calls of a file; a helper's generic call is hidden once its callers were resolved."""
+        f = self.files.get(path) or {"http": []}
+        resolved = {w for wf, w in getattr(self, "resolved_wrappers", set()) if wf == path}
+        out = []
+        for verb, url, line, via, generic in f["http"]:
+            if generic and resolved:
+                continue
+            out.append((verb, url, line, via, generic))
+        return out
 
     def reaches_http(self, path, seen, depth=0):
         cache = self.__dict__.setdefault("_reach", {})
@@ -1865,7 +2065,7 @@ class ReactAnalyzer:
         f = self.files.get(path)
         if not f or path in seen or depth > 6:
             return False
-        if f["http"]:
+        if self.eff_http(path):
             cache[path] = True
             return True
         seen.add(path)
@@ -2601,6 +2801,650 @@ class TerraformAnalyzer:
 
 
 # ==========================================================================
+# CI/CD pipeline (.gitlab-ci.yml) and container (Dockerfile)
+# ==========================================================================
+
+CI_RESERVED = {"stages", "variables", "include", "default", "workflow", "image", "services", "cache",
+               "before_script", "after_script", "spec", "pages"}
+DEFAULT_STAGES = [".pre", "build", "test", "deploy", ".post"]
+
+
+def flow_list(v):
+    """'[a, "b:c"]' -> ['a', 'b:c']"""
+    v = (v or "").strip()
+    if v.startswith("[") and v.endswith("]"):
+        return [x.strip().strip("\"'") for x in split_args(v[1:-1] + ")") if x.strip()]
+    return [v.strip("\"'")] if v else []
+
+
+def env_from_name(name):
+    toks = [t for t in re.split(r"[^A-Za-z0-9]+", (name or "").lower()) if t]
+    if len(toks) == 1 and toks[0] in ("test", "tests"):
+        return None  # a plain "test" stage/job/script runs unit tests, it is not the test environment
+    for t in toks:
+        if t in ENV_ALIASES and t not in ("default", "local"):
+            return ENV_ALIASES[t]
+    return None
+
+
+def _top_keys(text):
+    """Top-level YAML keys in order with their line numbers and anchors."""
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        m = re.match(r'^("[^"]+"|\'[^\']+\'|[^\s#\-](?:[^:\n]|:(?!\s|$))*?):(?=\s|$)(?:\s+(&[\w-]+))?', line)
+        if m and not line.startswith((" ", "\t", "-")):
+            out.append((m.group(1).strip("\"'"), i, (m.group(2) or "")[1:]))
+    return out
+
+
+def _group_flat(flat, keys):
+    """Split a flat YAML dict into {top_key: {sub_key: value}}."""
+    names = sorted({k for k, _, _ in keys}, key=len, reverse=True)
+    out = {}
+    for k, v in flat.items():
+        for n in names:
+            if k == n:
+                out.setdefault(n, {})[""] = v
+                break
+            if k.startswith(n + ".") or k.startswith(n + "["):
+                sub = k[len(n):]
+                out.setdefault(n, {})[sub[1:] if sub.startswith(".") else sub] = v
+                break
+    return out
+
+
+def analyze_pipeline(repo_root, proot):
+    """Read .gitlab-ci.yml (and local includes) into stages, jobs, includes and variables."""
+    main = os.path.join(repo_root, ".gitlab-ci.yml")
+    if not os.path.isfile(main):
+        return None
+    files, queue = [], [main]
+    raw_jobs, anchors, includes, variables, stages = {}, {}, [], {}, []
+    while queue:
+        path = queue.pop(0)
+        if path in files or not os.path.isfile(path):
+            continue
+        files.append(path)
+        text = read(path)
+        fr = rel(proot, path)
+        keys = _top_keys(text)
+        line_of = {k: ln for k, ln, _ in keys}
+        for k, ln, a in keys:
+            if a:
+                anchors[a] = k
+        docs = parse_yaml(text)
+        flat = {}
+        for d in docs:
+            flat.update(d)
+        groups = _group_flat(flat, keys)
+        # includes
+        inc = groups.get("include", {})
+        items = {}
+        for sk, v in inc.items():
+            m = re.match(r"^(?:\[(\d+)\])?\.?(.*)$", sk)
+            idx, rest = (m.group(1) or "0"), m.group(2)
+            items.setdefault(idx, {})[rest or "local"] = v
+        for idx, it in sorted(items.items()):
+            kind = next((k for k in ("component", "project", "remote", "template", "local") if k in it), "local")
+            value = it.get(kind, "")
+            if kind == "local" and not value:
+                value = it.get("", "")
+            inputs = {k.split(".", 1)[1]: v for k, v in it.items() if k.startswith("inputs.")}
+            extra = {k: v for k, v in it.items() if k in ("file", "ref") or k.startswith("file[")}
+            includes.append({"type": kind, "value": value, "inputs": inputs, "extra": extra, "file": fr,
+                             "line": line_of.get("include", 1)})
+            if kind == "local" and value:
+                pat = os.path.join(repo_root, value.lstrip("/"))
+                if "*" in pat:
+                    import glob
+                    queue += sorted(glob.glob(pat, recursive=True))
+                else:
+                    queue.append(pat)
+        if "stages" in groups:
+            st = groups["stages"]
+            vals = [v for k, v in sorted(st.items(), key=lambda kv: int(re.sub(r"\D", "", kv[0]) or 0)) if k]
+            if not vals and "" in st:
+                vals = flow_list(st[""])
+            stages += [s for s in vals if s not in stages]
+        for k, v in groups.get("variables", {}).items():
+            name = k.split(".")[0]
+            if k.endswith(".description"):
+                continue
+            variables[name] = v
+        for name, sub in groups.items():
+            if name in CI_RESERVED:
+                continue
+            raw_jobs[name] = {"keys": sub, "file": fr, "line": line_of.get(name, 1)}
+    # resolve <<: *anchor and extends
+    def resolved(name, depth=0):
+        j = raw_jobs.get(name)
+        if not j or depth > 5:
+            return {}
+        out = {}
+        merge = j["keys"].get("<<", "")
+        for a in re.findall(r"\*([\w-]+)", merge):
+            out.update(resolved(anchors.get(a, a), depth + 1))
+        ext = [v for k, v in j["keys"].items() if k == "extends" or re.match(r"extends\[\d+\]$", k)]
+        for e in ext:
+            for t in flow_list(e):
+                out.update(resolved(t, depth + 1))
+        out.update({k: v for k, v in j["keys"].items() if k != "<<"})
+        return out
+    if not stages:
+        stages = list(DEFAULT_STAGES)
+    jobs = []
+    for name, j in raw_jobs.items():
+        if name.startswith("."):
+            continue
+        k = resolved(name)
+        def lst(prefix):
+            vals = [v for kk, v in k.items() if re.fullmatch(re.escape(prefix) + r"(\[\d+\])?(\.job)?", kk)]
+            out = []
+            for v in vals:
+                out += flow_list(v)
+            return out
+        rules = []
+        for kk, v in sorted(k.items()):
+            m = re.match(r"rules\[(\d+)\]\.(\w+)", kk)
+            if m:
+                while len(rules) <= int(m.group(1)):
+                    rules.append({})
+                rules[int(m.group(1))][m.group(2)] = v
+        env_name = k.get("environment.name") or k.get("environment", "")
+        when = k.get("when", "")
+        manual = when == "manual" or any(r.get("when") == "manual" for r in rules)
+        stage = k.get("stage", "test")
+        env = env_of_name(env_name) if env_name else None
+        env = env or env_from_name(name) or env_from_name(stage)
+        jobs.append({
+            "name": name, "stage": stage, "file": j["file"], "line": j["line"],
+            "image": k.get("image") or k.get("image.name", ""),
+            "script": [v for kk, v in sorted(k.items(), key=lambda kv: kv[0]) if re.fullmatch(r"(before_script|script|after_script)(\[\d+\])?", kk)],
+            "needs": lst("needs"), "dependencies": lst("dependencies"), "extends": lst("extends"),
+            "when": when, "manual": manual, "rules": rules,
+            "only": lst("only"), "except": lst("except"),
+            "environment": {"name": env_name, "url": k.get("environment.url", ""), "action": k.get("environment.action", "")},
+            "env": env, "trigger": k.get("trigger") or k.get("trigger.project") or k.get("trigger.include", ""),
+            "variables": {kk.split(".", 1)[1].split(".")[0]: v for kk, v in k.items() if kk.startswith("variables.")
+                          and not kk.endswith(".description")},
+            "artifacts": lst("artifacts.paths"), "tags": lst("tags"),
+            "allow_failure": k.get("allow_failure", ""),
+        })
+    for j in jobs:
+        if j["stage"] not in stages:
+            stages.append(j["stage"])
+    local_names = {j["name"] for j in jobs}
+    external_needs = {}
+    for j in jobs:
+        for n in j["needs"] + j["dependencies"]:
+            if n not in local_names:
+                external_needs.setdefault(n, []).append(j["name"])
+    remote = [i for i in includes if i["type"] != "local"]
+    stage_list = []
+    for s in stages:
+        sj = [j["name"] for j in jobs if j["stage"] == s]
+        stage_list.append({"name": s, "env": env_from_name(s), "jobs": sj,
+                           "external": not sj and bool(remote)})
+    envs = {}
+    for s in stage_list:
+        if s["env"]:
+            envs.setdefault(s["env"], {"stages": [], "jobs": [], "external_jobs": [], "urls": [], "manual": False})["stages"].append(s["name"])
+    for j in jobs:
+        if j["env"]:
+            e = envs.setdefault(j["env"], {"stages": [], "jobs": [], "external_jobs": [], "urls": [], "manual": False})
+            e["jobs"].append(j["name"])
+            e["manual"] = e["manual"] or j["manual"]
+            if j["environment"]["url"]:
+                e["urls"].append(j["environment"]["url"])
+            for vk, vv in j["variables"].items():
+                if re.search(r"(URL|URI|HOST|DOMAIN|ENDPOINT)", vk) and re.search(r"://|\.", vv):
+                    e["urls"].append(f"{vk}={vv}")
+    for n in external_needs:
+        e = env_from_name(n)
+        if e:
+            envs.setdefault(e, {"stages": [], "jobs": [], "external_jobs": [], "urls": [], "manual": False})["external_jobs"].append(n)
+    return {"files": [rel(proot, f) for f in files], "stages": stage_list, "jobs": jobs, "includes": includes,
+            "variables": variables, "external_needs": external_needs, "envs": envs, "root": rel(proot, repo_root)}
+
+
+def pipeline_family(p, module):
+    """Pipeline variables as an environment comparison (global vars = default column)."""
+    raw = {"default": {}}
+    files = [{"path": f, "env": "pipeline"} for f in p["files"]]
+    for k, v in p["variables"].items():
+        raw["default"][k] = v
+    for inc in p["includes"]:
+        if inc["inputs"]:
+            short = re.sub(r"@.*$", "", inc["value"].split("/")[-1])
+            for k, v in inc["inputs"].items():
+                raw["default"][f"include {short} · input {k}"] = v
+    for j in p["jobs"]:
+        if not j["env"]:
+            continue
+        d = raw.setdefault(j["env"], {})
+        for k, v in j["variables"].items():
+            d[k] = v
+        if j["environment"]["url"]:
+            d[f"deploy URL ({j['name']})"] = j["environment"]["url"]
+    if not any(raw.values()):
+        return None
+    if not raw["default"]:
+        del raw["default"]
+    envs = sorted(raw, key=env_rank)
+    keys = []
+    for e in envs:
+        for k in raw[e]:
+            if k not in keys:
+                keys.append(k)
+    base = raw.get("default", {})
+    vals = {e: {k: ({"v": mask_value(k, raw[e][k]), "own": True} if k in raw[e] else
+                    {"v": mask_value(k, base[k]), "own": False}) for k in keys if k in raw[e] or (k in base and e != "default")}
+            for e in envs}
+    return {"family": f"{p['root'] if p['root'] != '.' else ''}/.gitlab-ci.yml (pipeline variables)".lstrip("/"),
+            "module": module, "files": files, "envs": envs, "keys": keys, "values": vals,
+            "tags": {k: classify_value(k, next((raw[e][k] for e in envs if k in raw[e]), "")) for k in keys}}
+
+
+def analyze_docker(d, proot):
+    out = []
+    for path in walk(d, None):
+        b = os.path.basename(path)
+        if not re.match(r"^(Dockerfile|Containerfile)(\..+)?$|.+\.Dockerfile$", b):
+            continue
+        r = rel(proot, path)
+        if r.count("/") > 3:
+            continue
+        info = {"file": r, "stages": [], "expose": [], "env": [], "args": [], "cmd": "", "entrypoint": "", "workdir": ""}
+        text = read(path)
+        joined = re.sub(r"\\\n", " ", text)
+        for i, line in enumerate(text.splitlines(), 1):
+            s = line.strip()
+            m = re.match(r"(?i)^FROM\s+(\S+)(?:\s+AS\s+(\S+))?", s)
+            if m:
+                info["stages"].append({"image": m.group(1), "name": m.group(2) or "", "line": i})
+            m = re.match(r"(?i)^EXPOSE\s+(.+)", s)
+            if m:
+                info["expose"] += m.group(1).split()
+            m = re.match(r"(?i)^(ENV|ARG)\s+(\w+)(?:\s*=\s*|\s+)?(.*)$", s)
+            if m:
+                info["env" if m.group(1).upper() == "ENV" else "args"].append(
+                    {"name": m.group(2), "value": mask_value(m.group(2), m.group(3).strip().strip('"')), "line": i})
+            m = re.match(r"(?i)^(CMD|ENTRYPOINT|WORKDIR)\s+(.+)", s)
+            if m:
+                info[m.group(1).lower()] = m.group(2)
+        out.append(info)
+    return out
+
+
+def script_env_family(d, proot, module):
+    """Env vars set in package.json scripts, package config and dev-server/proxy configs."""
+    raw, files = {}, []
+    pkg_path = os.path.join(d, "package.json")
+    pkg = load_json(pkg_path) if os.path.isfile(pkg_path) else {}
+    if not isinstance(pkg, dict):
+        pkg = {}
+    for name, cmd in (pkg.get("scripts") or {}).items():
+        env = env_from_name(name) or "default"
+        for m in re.finditer(r"(?:^|[\s;&(])([A-Z][A-Z0-9_]{1,})=(\"[^\"]*\"|'[^']*'|[^\s;&]+)", cmd):
+            raw.setdefault(env, {})[f"npm run {name} · {m.group(1)}"] = m.group(2).strip("\"'")
+        for m in re.finditer(r"--(target|port|mode|base-?href|env(?:\.\w+)?|configuration|api|host)[= ](\S+)", cmd):
+            raw.setdefault(env, {})[f"npm run {name} · --{m.group(1)}"] = m.group(2)
+    for k, v in flatten_json(pkg.get("config") or {}).items():
+        raw.setdefault("default", {})[f"package.json config.{k}"] = v
+    if raw:
+        files.append({"path": rel(proot, pkg_path), "env": "scripts"})
+    before = sum(len(v) for v in raw.values())
+    # Makefile (any ecosystem): top-level variables and env vars / flags set inside targets
+    for mk in ("Makefile", "makefile", "GNUmakefile"):
+        mp = os.path.join(d, mk)
+        if not os.path.isfile(mp):
+            continue
+        target = None
+        for line in read(mp).splitlines():
+            if re.match(r"^\s*#", line):
+                continue
+            tm = re.match(r"^([\w./-]+)\s*:(?!=)", line)
+            if tm and not line.startswith("\t"):
+                target = tm.group(1)
+                continue
+            vm = re.match(r"^([A-Za-z_][\w]*)\s*(\?=|:=|=|\+=)\s*(.*)$", line)
+            if vm and not line.startswith("\t"):
+                raw.setdefault("default", {})[f"Makefile · {vm.group(1)}"] = vm.group(3).strip()
+                target = None
+                continue
+            if line.startswith("\t") and target:
+                env = env_from_name(target) or "default"
+                for m in re.finditer(r"(?:^|[\s;&(])([A-Z][A-Z0-9_]{1,})=(\"[^\"]*\"|'[^']*'|[^\s;&]+)", line):
+                    raw.setdefault(env, {})[f"make {target} · {m.group(1)}"] = m.group(2).strip("\"'")
+                for m in re.finditer(r"(-var-file[= ]\S+|-var[= ]['\"]?[\w.-]+=[^'\"\s]+|--?spring\.profiles\.active=\S+|"
+                                     r"-D[\w.]+=\S+|-X\s+[\w./]+=\S+|--(?:env|profile|target|port)[= ]\S+|-chdir=\S+|workspace (?:select|new) \S+)", line):
+                    k, _, v = m.group(1).replace(" ", "=", 1).partition("=")
+                    raw.setdefault(env, {})[f"make {target} · {k}"] = v.strip("'\"")
+        files.append({"path": rel(proot, mp), "env": "Makefile"})
+    # Gradle: bootRun / test environment, system properties, JVM args, program args
+    for gf in ("build.gradle", "build.gradle.kts"):
+        gp = os.path.join(d, gf)
+        if not os.path.isfile(gp):
+            continue
+        text = strip_comments(read(gp), "kt")
+        for bm in re.finditer(r"\b(bootRun|test|run|bootTestRun|tasks\.named\([\"'](\w+)[\"']\))\s*(?:\([^)]*\))?\s*\{", text):
+            task = bm.group(2) or bm.group(1)
+            body = text[bm.end():match_close(mask_strings(text, "kt"), bm.end() - 1)]
+            for m in re.finditer(r"environment\s*\(?\s*[\"']([^\"']+)[\"']\s*,\s*[\"']([^\"']*)[\"']", body):
+                raw.setdefault("default", {})[f"gradle {task} · env {m.group(1)}"] = m.group(2)
+            for m in re.finditer(r"systemProperty\s*\(?\s*[\"']([^\"']+)[\"']\s*,\s*[\"']([^\"']*)[\"']", body):
+                raw.setdefault("default", {})[f"gradle {task} · -D{m.group(1)}"] = m.group(2)
+            for m in re.finditer(r"[\"'](-D[\w.-]+|--[\w.-]+)=([^\"']*)[\"']", body):
+                raw.setdefault("default", {})[f"gradle {task} · {m.group(1)}"] = m.group(2)
+        files.append({"path": rel(proot, gp), "env": "gradle"})
+    # Maven: profiles (often one per environment) and plugin JVM arguments
+    pom = os.path.join(d, "pom.xml")
+    if os.path.isfile(pom):
+        text = read(pom)
+        for pm in re.finditer(r"<profile>(.*?)</profile>", text, re.S):
+            body = pm.group(1)
+            pid = re.search(r"<id>\s*([^<]+)</id>", body)
+            if not pid:
+                continue
+            env = env_of_name(pid.group(1)) or pid.group(1).strip()
+            props = re.search(r"<properties>(.*?)</properties>", body, re.S)
+            for m in re.finditer(r"<([\w.-]+)>([^<]*)</\1>", props.group(1) if props else ""):
+                raw.setdefault(env, {})[f"maven profile · {m.group(1)}"] = m.group(2).strip()
+            if "activeByDefault>true" in body.replace(" ", ""):
+                raw.setdefault(env, {})["maven profile · active by default"] = "true"
+        for m in re.finditer(r"<(jvmArguments|profiles|arguments)>(.*?)</\1>", text, re.S):
+            raw.setdefault("default", {})[f"spring-boot-maven-plugin · {m.group(1)}"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(2))).strip()
+        files.append({"path": rel(proot, pom), "env": "maven"})
+    if sum(len(v) for v in raw.values()) == before:
+        files = [f for f in files if f["env"] not in ("Makefile", "gradle", "maven")]
+    for path in walk(d, (".js", ".cjs", ".mjs", ".ts", ".json")):
+        b = os.path.basename(path)
+        if not re.match(r"^(webpack.*|vite\.config.*|setupProxy.*|craco\.config.*|next\.config.*|vue\.config.*|"
+                        r"proxy\.conf.*|proxy.*\.(js|json)|rsbuild\.config.*|\.?umirc.*)$", b):
+            continue
+        r = rel(proot, path)
+        if rel(d, path).count("/") > 1:
+            continue
+        text = read(path)
+        env = env_from_name(b) or "default"
+        found = False
+        for m in re.finditer(r"[\"']([^\"']+)[\"']\s*:\s*\{[^{}]*?target\s*:\s*[\"']([^\"']+)", text):
+            raw.setdefault(env, {})[f"{b} · proxy {m.group(1)}"] = m.group(2)
+            found = True
+        if not found:
+            for m in re.finditer(r"target\s*:\s*[\"'](https?://[^\"']+)", text):
+                raw.setdefault(env, {})[f"{b} · proxy target"] = m.group(1)
+                found = True
+        pm = re.search(r"\bport\s*:\s*(\d{2,5})", text)
+        if pm:
+            raw.setdefault(env, {})[f"{b} · dev server port"] = pm.group(1)
+            found = True
+        for m in re.finditer(r"[\"'](process\.env\.\w+|import\.meta\.env\.\w+)[\"']\s*:", text):
+            raw.setdefault(env, {})[f"{b} · defines {m.group(1)}"] = "(set at build time)"
+            found = True
+        if found:
+            files.append({"path": r, "env": env})
+    if not raw:
+        return None
+    envs = sorted(raw, key=env_rank)
+    keys = []
+    for e in envs:
+        for k in raw[e]:
+            if k not in keys:
+                keys.append(k)
+    vals = {e: {k: {"v": mask_value(k, raw[e][k]), "own": True} for k in keys if k in raw[e]} for e in envs}
+    return {"family": f"{rel(proot, d) if rel(proot, d) != '.' else ''}/build and run settings (scripts, Makefile, Gradle/Maven, dev server)".lstrip("/"),
+            "module": module, "files": files, "envs": envs, "keys": keys, "values": vals,
+            "tags": {k: classify_value(k.split(" · ")[-1], next((raw[e][k] for e in envs if k in raw[e]), "")) or
+                     ("url" if any("://" in str(raw[e].get(k, "")) for e in envs) else "") for k in keys}}
+
+
+# ==========================================================================
+# "How to run it": commands per ecosystem, explained in plain words
+# ==========================================================================
+
+CMD_RULES = [
+    (r"start-server-and-test", "Starts the app, waits until it answers, then runs the tests against it"),
+    (r"\bcypress\s+open\b", "Opens the Cypress window to run end-to-end tests by hand in a visible browser"),
+    (r"\bcypress\s+run\b|cypress-parallel", "Runs the Cypress end-to-end tests without a window (the way CI runs them)"),
+    (r"\bcypress\s+verify\b", "Checks that Cypress is installed and can start"),
+    (r"\bcypress\s+info\b", "Prints Cypress details: version, browsers found, settings"),
+    (r"\b(jest|vitest|react-scripts\s+test|mocha|karma|ava)\b", "Runs the unit tests"),
+    (r"\b(playwright\s+test)\b", "Runs the Playwright end-to-end tests"),
+    (r"(webpack\s+serve|webpack-dev-server|react-scripts\s+start|next\s+dev|ng\s+serve|\bvite(\s+dev)?(\s+--|\s*$))",
+     "Starts the local development server; the page reloads when you save a file"),
+    (r"(\bwebpack\b|vite\s+build|react-scripts\s+build|next\s+build|ng\s+build|rollup|parcel\s+build)",
+     "Builds the app for deployment (bundled files, usually in dist/ or build/)"),
+    (r"\bnext\s+start\b", "Runs the already-built Next.js app"),
+    (r"\beslint\b.*--fix", "Checks the code for style problems and common mistakes, and fixes what it can"),
+    (r"\beslint\b|\btslint\b|stylelint", "Checks the code for style problems and common mistakes (lint)"),
+    (r"\bprettier\b", "Formats the code"),
+    (r"\btsc\b", "Type-checks / compiles the TypeScript code"),
+    (r"\bhusky\b", "Installs the git hooks (checks that run before commit or push)"),
+    (r"lint-staged", "Lints only the files you are about to commit"),
+    (r"(npm-run-all|run-[ps]\b|concurrently)", "Runs several of the other scripts together"),
+    (r"(http-server|\bserve\s)", "Serves the built files locally"),
+    (r"\b(rimraf|rm\s+-rf)\b", "Deletes old build output (clean)"),
+    (r"\bdocker\s+compose\s+up|docker-compose\s+up", "Starts the containers defined in docker-compose"),
+    (r"\bdocker\s+build\b", "Builds the Docker image"),
+    (r"\bdocker\s+push\b", "Pushes the Docker image to the registry"),
+    (r"\bkubectl\s+apply\b", "Deploys manifests to Kubernetes"),
+    (r"\bhelm\s+(upgrade|install)\b", "Deploys the Helm chart"),
+    (r"\bgo\s+run\b", "Runs the Go program"),
+    (r"\bgo\s+build\b", "Builds the Go binary"),
+    (r"\bgo\s+test\b", "Runs the Go tests"),
+    (r"\bgo\s+vet\b|golangci-lint|staticcheck", "Checks the Go code for problems (lint)"),
+    (r"\bgo\s+generate\b|mockgen|\bsqlc\b|protoc", "Generates code (mocks, SQL or protobuf bindings)"),
+    (r"\bswag\s+init\b", "Generates the Swagger/OpenAPI docs"),
+    (r"terraform\b.*\binit\b", "Prepares the stack: downloads providers and modules, connects to the state backend"),
+    (r"terraform\b.*\bplan\b", "Shows what would change in the cloud, without changing anything"),
+    (r"terraform\b.*\bapply\b", "Makes the changes in the cloud"),
+    (r"terraform\b.*\bdestroy\b", "Deletes everything this stack created"),
+    (r"terraform\b.*\b(fmt|validate)\b", "Formats / validates the Terraform files"),
+    (r"terraform\b.*\bworkspace\s+select\b", "Switches to another Terraform workspace (environment)"),
+    (r"(gradlew|gradle)\b.*\bbootRun\b|spring-boot:run", "Starts the Spring Boot app locally"),
+    (r"(gradlew|gradle)\b.*\b(bootJar|assemble)\b|mvn\b.*\bpackage\b", "Builds the runnable jar"),
+    (r"(gradlew|gradle)\b.*\bbuild\b|mvn\b.*\b(verify|install)\b", "Compiles, runs the tests and builds the jar"),
+    (r"(gradlew|gradle)\b.*\btest\b|mvn\b.*\btest\b", "Runs the tests"),
+    (r"\bnpm\s+(ci|install)\b|\byarn(\s+install)?\s*$", "Installs the dependencies"),
+    (r"\bnode\s+(\S+\.m?[jt]s)", "Runs a Node script"),
+    (r"^\s*echo\b", "Prints a message"),
+]
+
+
+def explain_cmd(cmd):
+    parts = [x for x in re.split(r"\s*(?:&&|;|\|\||\n)\s*", cmd.strip()) if x.strip()]
+    if len(parts) > 1:
+        steps = []
+        for part in parts:
+            e = _explain_one(part)
+            if e != "Custom command: see what it runs" and e not in steps:
+                steps.append(e)
+        if len(steps) > 1:
+            return "Several steps: " + "; then ".join(x[0].lower() + x[1:] for x in steps)
+        if steps:
+            return steps[0]
+    return _explain_one(cmd)
+
+
+def _explain_one(cmd):
+    what = ""
+    for rx, text in CMD_RULES:
+        if re.search(rx, cmd):
+            what = text
+            break
+    nm = re.search(r"\bnode\s+(\S+\.m?[jt]s)", cmd)
+    if what == "Runs a Node script" and nm:
+        what = f"Runs the Node script {nm.group(1)}"
+    chained = re.findall(r"(?:npm run|yarn|pnpm run)\s+([\w:.-]+)", cmd)
+    if not what and chained:
+        what = "Runs these other scripts: " + ", ".join(chained)
+    envs = re.findall(r"(?:^|[\s;&(])([A-Z][A-Z0-9_]{1,})=([^\s;&]+)", cmd)
+    if envs:
+        what = (what or "Runs a command") + " with " + ", ".join(f"{k}={mask_value(k, v)}" for k, v in envs[:4])
+    return what or "Custom command: see what it runs"
+
+
+def _line_in(text, needle):
+    i = text.find(needle)
+    return text.count("\n", 0, i) + 1 if i >= 0 else 1
+
+
+def shell_scripts(d, proot):
+    out = []
+    for path in walk(d, (".sh", ".ps1", ".bat", ".cmd")):
+        r = rel(d, path)
+        if r.count("/") > 2:
+            continue
+        text = read(path, 200_000)
+        desc = ""
+        for line in text.splitlines()[:15]:
+            m = re.match(r"^\s*(?:#|::|REM\s|//)\s*(?!!)(.{8,})$", line, re.I)
+            if m and not re.match(r"(?i)(usage|set |shellcheck|-\*-)", m.group(1)):
+                desc = m.group(1).strip()
+                break
+        if not desc:
+            desc = explain_cmd(text[:2000])
+            desc = desc if desc != "Custom command: see what it runs" else "Shell script (no description comment)"
+        run = ("./" if path.endswith(".sh") else ".\\\\") + r.replace("/", "\\\\" if not path.endswith(".sh") else "/")
+        out.append({"cmd": run, "runs": "", "what": desc, "source": f"{rel(proot, path)}:1", "kind": "script"})
+    return out
+
+
+def makefile_cmds(d, proot):
+    out = []
+    for mk in ("Makefile", "makefile", "GNUmakefile"):
+        p = os.path.join(d, mk)
+        if not os.path.isfile(p):
+            continue
+        lines = read(p).splitlines()
+        i = 0
+        while i < len(lines):
+            m = re.match(r"^([\w./-]+)\s*:(?!=)([^\n]*)$", lines[i])
+            if m and not lines[i].startswith("\t") and m.group(1) not in (".PHONY", ".DEFAULT_GOAL"):
+                name, deps = m.group(1), m.group(2).split("#")[0].strip()
+                comment = ""
+                if i > 0 and lines[i - 1].lstrip().startswith("#"):
+                    comment = lines[i - 1].lstrip("# ").strip()
+                inline = re.search(r"##\s*(.+)$", lines[i])
+                comment = (inline.group(1).strip() if inline else comment)
+                recipe = []
+                j = i + 1
+                while j < len(lines) and (lines[j].startswith("\t") or not lines[j].strip()):
+                    if lines[j].strip():
+                        recipe.append(lines[j].strip().lstrip("@-"))
+                    j += 1
+                runs = " && ".join(recipe) or (f"(runs targets: {deps})" if deps else "")
+                what = comment or (explain_cmd("\n".join(recipe)) if recipe else (f"Runs the targets {deps}" if deps else "Does nothing by itself"))
+                out.append({"cmd": f"make {name}", "runs": runs, "what": what, "source": f"{rel(proot, p)}:{i + 1}", "kind": "make"})
+                i = j
+                continue
+            i += 1
+    return out
+
+
+def commands_for(kind, d, proot, analyzer=None):
+    """Commands a developer can run, with what each one does and where it is defined."""
+    out = []
+    if kind == "react":
+        p = os.path.join(d, "package.json")
+        text = read(p)
+        pkg = load_json(p)
+        scripts = pkg.get("scripts") or {} if isinstance(pkg, dict) else {}
+        for name, cmd in scripts.items():
+            run = "npm start" if name == "start" else "npm test" if name == "test" else f"npm run {name}"
+            what = explain_cmd(cmd)
+            if name == "prepare":
+                what = "Runs automatically after npm install. " + what
+            elif name in ("precommit", "pre-commit", "prepush", "pre-push", "commitmsg"):
+                what = f"Git hook: runs before every {'push' if 'push' in name else 'commit'}. " + what
+            elif re.match(r"^(pre|post)(.+)$", name) and re.match(r"^(pre|post)(.+)$", name).group(2) in scripts:
+                pp, base = re.match(r"^(pre|post)(.+)$", name).groups()
+                what = f"Runs automatically {'before' if pp == 'pre' else 'after'} npm run {base}. " + what
+            out.append({"cmd": run, "runs": cmd, "what": what, "source": f"{rel(proot, p)}:{_line_in(text, json.dumps(name) + ':')}",
+                        "kind": "npm"})
+    elif kind == "spring":
+        gradle = next((f for f in ("build.gradle", "build.gradle.kts") if os.path.isfile(os.path.join(d, f))), None)
+        res = os.path.join(d, "src", "main", "resources")
+        profiles = sorted({m.group(1) for f in (os.listdir(res) if os.path.isdir(res) else [])
+                           for m in [re.match(r"application-([\w-]+)\.(ya?ml|properties)$", f)] if m}, key=env_rank)
+        if gradle:
+            gp = os.path.join(d, gradle)
+            text = read(gp)
+            src = f"{rel(proot, gp)}:1"
+            wrapper = "./gradlew" if os.path.exists(os.path.join(d, "gradlew")) else "gradle"
+            out += [{"cmd": f"{wrapper} bootRun", "runs": "", "what": "Starts the Spring Boot app locally (default profile)", "source": src, "kind": "gradle"},
+                    {"cmd": f"{wrapper} test", "runs": "", "what": "Runs the tests", "source": src, "kind": "gradle"},
+                    {"cmd": f"{wrapper} build", "runs": "", "what": "Compiles, runs the tests and builds the jar in build/libs/", "source": src, "kind": "gradle"},
+                    {"cmd": f"{wrapper} dependencies --configuration runtimeClasspath", "runs": "", "what": "Shows the full dependency tree (useful for vulnerabilities)", "source": src, "kind": "gradle"}]
+            for pr in profiles:
+                out.append({"cmd": f"{wrapper} bootRun --args='--spring.profiles.active={pr}'", "runs": "",
+                            "what": f"Starts the app locally with the {pr} settings (application-{pr} file)", "source": f"{rel(proot, res)}/application-{pr}.*", "kind": "gradle"})
+            for m in re.finditer(r"(?:tasks\.register\s*\(\s*[\"'](\w+)[\"']|^\s*task\s+(\w+))", text, re.M):
+                name = m.group(1) or m.group(2)
+                body = text[m.end():m.end() + 600]
+                dm = re.search(r"description\s*=?\s*[\"']([^\"']+)", body)
+                out.append({"cmd": f"{wrapper} {name}", "runs": "", "what": dm.group(1) if dm else "Custom Gradle task (no description set)",
+                            "source": f"{rel(proot, gp)}:{text.count(chr(10), 0, m.start()) + 1}", "kind": "gradle"})
+        if os.path.isfile(os.path.join(d, "pom.xml")):
+            pp = os.path.join(d, "pom.xml")
+            text = read(pp)
+            mvn = "./mvnw" if os.path.exists(os.path.join(d, "mvnw")) else "mvn"
+            src = f"{rel(proot, pp)}:1"
+            out += [{"cmd": f"{mvn} spring-boot:run", "runs": "", "what": "Starts the Spring Boot app locally", "source": src, "kind": "maven"},
+                    {"cmd": f"{mvn} test", "runs": "", "what": "Runs the tests", "source": src, "kind": "maven"},
+                    {"cmd": f"{mvn} verify", "runs": "", "what": "Compiles, tests and packages the jar in target/", "source": src, "kind": "maven"},
+                    {"cmd": f"{mvn} dependency:tree", "runs": "", "what": "Shows the full dependency tree", "source": src, "kind": "maven"}]
+            for m in re.finditer(r"<profile>\s*<id>\s*([^<]+)</id>", text):
+                out.append({"cmd": f"{mvn} -P{m.group(1).strip()} spring-boot:run", "runs": "",
+                            "what": f"Runs with the Maven profile {m.group(1).strip()}", "source": f"{rel(proot, pp)}:{text.count(chr(10), 0, m.start()) + 1}", "kind": "maven"})
+            for pr in profiles:
+                out.append({"cmd": f"{mvn} spring-boot:run -Dspring-boot.run.profiles={pr}", "runs": "",
+                            "what": f"Starts the app locally with the {pr} settings", "source": f"{rel(proot, res)}/application-{pr}.*", "kind": "maven"})
+    elif kind == "go":
+        mains = []
+        for path in walk(d, (".go",)):
+            if path.endswith("_test.go"):
+                continue
+            t = read(path, 400_000)
+            if re.search(r"^package\s+main\b", t, re.M) and re.search(r"^func\s+main\s*\(", t, re.M):
+                rd = rel(d, os.path.dirname(path))
+                if rd not in [x[0] for x in mains]:
+                    mains.append((rd, rel(proot, path), t.count("\n", 0, re.search(r"^func\s+main", t, re.M).start()) + 1))
+        for rd, fp, ln in mains:
+            target = "." if rd == "." else "./" + rd
+            out.append({"cmd": f"go run {target}", "runs": "", "what": f"Starts the program in {rd if rd != '.' else 'the repo root'}", "source": f"{fp}:{ln}", "kind": "go"})
+        gm = rel(proot, os.path.join(d, "go.mod"))
+        out += [{"cmd": "go test ./...", "runs": "", "what": "Runs all the tests", "source": f"{gm}:1", "kind": "go"},
+                {"cmd": "go build ./...", "runs": "", "what": "Compiles everything (checks that it builds)", "source": f"{gm}:1", "kind": "go"},
+                {"cmd": "go mod tidy", "runs": "", "what": "Cleans go.mod/go.sum after dependency changes", "source": f"{gm}:1", "kind": "go"}]
+    elif kind == "terraform" and analyzer:
+        for st in sorted(analyzer.stacks.values(), key=lambda s: s["rel"]):
+            if not st["root"]:
+                continue
+            chdir = rel(d, st["dir"])
+            cd = f"terraform -chdir={chdir}" if chdir != "." else "terraform"
+            src = f"{st['files'][0]}:1" if st["files"] else st["rel"]
+            backends = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".hcl", ".tfbackend"))]
+            varfiles = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".tfvars", ".tfvars.json"))
+                        and os.path.basename(p) != "terraform.tfvars" and not p.endswith(".auto.tfvars")]
+            if backends:
+                for b in backends:
+                    out.append({"cmd": f"{cd} init -backend-config={b}", "runs": "", "what": explain_cmd("terraform init") + f" ({env_from_name(b) or b} state)", "source": src, "kind": "terraform"})
+            else:
+                out.append({"cmd": f"{cd} init", "runs": "", "what": explain_cmd("terraform init"), "source": src, "kind": "terraform"})
+            for v in varfiles or [None]:
+                flag = f" -var-file={v}" if v else ""
+                envn = env_from_name(v) if v else env_from_name(st["rel"])
+                tag = f" for {envn}" if envn else ""
+                out.append({"cmd": f"{cd} plan{flag}", "runs": "", "what": explain_cmd("terraform plan") + tag, "source": src, "kind": "terraform"})
+                out.append({"cmd": f"{cd} apply{flag}", "runs": "", "what": explain_cmd("terraform apply") + tag + " (asks for confirmation)", "source": src, "kind": "terraform"})
+    out += makefile_cmds(d, proot)
+    out += shell_scripts(d, proot)
+    return out
+
+
+# ==========================================================================
 # Project detection, environments, dependencies, facts
 # ==========================================================================
 
@@ -2672,6 +3516,9 @@ def readme_summary(d):
             p = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", p)
             p = re.sub(r"[*_`]{1,3}", "", p)
             p = re.sub(r"\s+", " ", p).strip()
+            if re.search(r"(?i)^(be sure to|make sure to|see also|for more info|check out|this project was (bootstrapped|generated)|"
+                         r"getting started|table of contents|todo)\b|go/\w+.*go/\w+", p):
+                continue
             if len(p) > 25:
                 out.append(p)
             if sum(len(x) for x in out) > 350:
@@ -2699,7 +3546,6 @@ def deps_and_stack(kind, d):
                            ("@apollo/client", "Apollo")):
             if lib in names and not any(s.startswith(label) for s in stack):
                 stack.append(f"{label} {re.sub(r'^[^0-9]*', '', names[lib])}".strip())
-        facts["Scripts"] = ", ".join(f"npm run {k}" for k in (pkg.get("scripts") or {}))
         if pkg.get("proxy"):
             facts["Dev proxy"] = pkg["proxy"]
         if pkg.get("description"):
@@ -2764,7 +3610,6 @@ def deps_and_stack(kind, d):
         dm = re.search(r"^\s*description\s*=\s*['\"]([^'\"]+)", g, re.M) or re.search(r"<description>([^<]+)", g)
         if dm:
             facts["_description"] = dm.group(1).strip()
-        facts["Run locally"] = "./gradlew bootRun" if "gradle" in "".join(os.listdir(d)) else "mvn spring-boot:run"
     return deps, stack, facts
 
 
@@ -2947,6 +3792,8 @@ def build_prompt(data):
         out.append("Stack: " + ", ".join(m["stack"]))
         for k, v in m["facts"].items():
             out.append(f"{k}: {v}")
+        if m.get("commands"):
+            out.append("Commands: " + "; ".join(f"{c['cmd']} = {c['what']}" for c in m["commands"][:25]))
         out.append("")
     out.append("## Entry points and their flows")
     for e in data["entries"][:80]:
@@ -2961,6 +3808,22 @@ def build_prompt(data):
             out.append(f"{env}: " + "; ".join(f"{f['key']}={f['value']}" for f in facts[:25]))
     for c in data["env"]["ci"]:
         out.append(f"Deploy job {c['job']} -> environment {c['name']} at {c['url'] or '(no url)'}")
+    for pl in data.get("pipelines", []):
+        out.append("")
+        out.append(f"## CI/CD pipeline ({', '.join(pl['files'])})")
+        out.append("Stages in order: " + " -> ".join(s["name"] + (f" [{s['env']}]" if s["env"] else "") for s in pl["stages"]))
+        for i in pl["includes"]:
+            if i["type"] != "local":
+                out.append(f"Includes {i['type']} {i['value']}" + (f" with inputs {i['inputs']}" if i["inputs"] else "")
+                           + " (its jobs are defined outside this repository)")
+        for j in pl["jobs"]:
+            out.append(f"Job {j['name']} (stage {j['stage']}{', manual' if j['manual'] else ''}"
+                       + (f", needs {', '.join(j['needs'])}" if j["needs"] else "") + ")")
+        if pl["variables"]:
+            out.append("Pipeline variables: " + ", ".join(f"{k}={mask_value(k, v)}" for k, v in pl["variables"].items()))
+    for dk in data.get("docker", []):
+        out.append(f"Container ({dk['file']}): base images {', '.join(x['image'] for x in dk['stages'])}; "
+                   f"exposes {', '.join(dk['expose']) or '-'}; starts with {dk['cmd'] or dk['entrypoint'] or '-'}")
     return "\n".join(out)
 
 
@@ -2992,6 +3855,28 @@ def analyze(root):
         ci_vars.update(v)
     for c in ci:
         envs.add(c["env"])
+    name_of_dir = {os.path.abspath(m["dir"]): m["name"] for m in modules}
+    pipelines, docker = [], []
+    for d in dict.fromkeys([root] + [m["dir"] for m in modules]):
+        pl = analyze_pipeline(d, root)
+        if pl:
+            pl["module"] = name_of_dir.get(os.path.abspath(d), "project")
+            pipelines.append(pl)
+            fam = pipeline_family(pl, pl["module"])
+            if fam:
+                families.append(fam)
+            envs.update(pl["envs"])
+            say(f"pipeline {pl['files'][0]}: {len(pl['stages'])} stages, {len(pl['jobs'])} jobs in this repo, "
+                f"{sum(1 for i in pl['includes'] if i['type'] != 'local')} external include(s)")
+        for dk in analyze_docker(d, root):
+            if dk["file"] not in {x["file"] for x in docker}:
+                dk["module"] = name_of_dir.get(os.path.abspath(d), "project")
+                docker.append(dk)
+    for d in dict.fromkeys([m["dir"] for m in modules] + [root]):
+        fam = script_env_family(d, root, name_of_dir.get(os.path.abspath(d), "project"))
+        if fam and fam["family"] not in {F["family"] for F in families}:
+            families.append(fam)
+            envs.update(fam["envs"])
     envs = sorted(envs, key=env_rank)
     say(f"{len(families)} config group(s), environments: {_c('1', ', '.join(envs) or 'none found')}")
     for c in ci:
@@ -3049,6 +3934,7 @@ def analyze(root):
             if a.base_urls:
                 facts["API base URL"] = a.base_urls[0][0] + f"  ({a.base_urls[0][1]})"
         m["facts"] = facts
+        m["commands"] = commands_for(m["kind"], m["dir"], root, a)
         m["env_reads"] = code_env_reads(m["dir"])
         m["counts"] = {t: sum(1 for e in model.entries if e["module"] == m["name"] and e["type"] == t)
                        for t in sorted({e["type"] for e in model.entries if e["module"] == m["name"]})}
@@ -3083,6 +3969,7 @@ def analyze(root):
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
         "overview": model.overview(),
+        "pipelines": pipelines, "docker": docker,
         "env": {"order": envs, "families": families, "facts": env_fact, "ci": ci, "ci_vars": ci_vars,
                 "tf_required": [x for a in analyzers.values() if isinstance(a, TerraformAnalyzer) for x in a.required_inputs()],
                 "placeholders": placeholders(families), "useful": useful},
@@ -3117,7 +4004,7 @@ section{display:none}section.on{display:block}
 h2{font-size:16px;margin:22px 0 8px}h2:first-child{margin-top:0}
 h3{font-size:14px;margin:16px 0 6px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:14px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .chip{font-size:12px;padding:2px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--line)}
 .muted{color:var(--muted)}.small{font-size:12px}
@@ -3168,6 +4055,16 @@ details.fam .body{padding:0 14px 14px;overflow:auto;max-height:70vh}
 textarea{width:100%;min-height:60vh;font:12.5px ui-monospace,Menlo,monospace;background:var(--code);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:12px}
 .note{border-left:3px solid var(--accent);padding:6px 12px;background:var(--soft);border-radius:0 8px 8px 0;margin:8px 0;font-size:13px}
 .empty{padding:30px;color:var(--muted);text-align:center}
+.stages{display:flex;gap:0;overflow-x:auto;padding:4px 2px 10px;align-items:flex-start}
+.stage{min-width:200px;max-width:240px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;flex:0 0 auto}
+.arrow{align-self:center;color:var(--muted);padding:0 6px;font-size:18px;flex:0 0 auto}
+.stage h4{margin:0 0 2px;font-size:13px;word-break:break-all}
+.job{border:1px solid var(--line);border-left:4px solid #2563eb;border-radius:8px;padding:6px 8px;margin-top:8px;cursor:pointer;font-size:12.5px;background:var(--node)}
+.job:hover{border-color:var(--accent)}
+.job.ext{border-style:dashed;border-left:4px dashed #9333ea;color:var(--muted)}
+.job .mono{word-break:break-all}
+.badge{font-size:10.5px;padding:1px 6px;border-radius:4px;background:#d97706;color:#fff;margin-left:4px}
+.badge.env{background:#7c3aed}
 @media (max-width:900px){.split{grid-template-columns:1fr}.list{max-height:300px}}
 </style>
 </head>
@@ -3182,6 +4079,7 @@ textarea{width:100%;min-height:60vh;font:12.5px ui-monospace,Menlo,monospace;bac
   <section id="t-endpoints"></section>
   <section id="t-flows"></section>
   <section id="t-envs"></section>
+  <section id="t-pipeline"></section>
   <section id="t-deps"></section>
   <section id="t-prompt"></section>
 </main>
@@ -3229,7 +4127,7 @@ const entryLabel = e => `${e.method} ${e.path}`;
 // ---------- header + tabs ----------
 $("#title").textContent = D.project;
 $("#meta").innerHTML = `${esc(D.modules.map(m => m.name + " (" + m.kind_label + ")").join(" · "))} &nbsp;·&nbsp; generated ${esc(D.generated)} by ${esc(D.tool)} &nbsp;·&nbsp; <span class="mono">${esc(D.root)}</span>`;
-const TABS = [["overview","Overview"],["endpoints","Entry points"],["flows","Flows"],["envs","Environments"],["deps","Dependencies"],["prompt","Copilot prompt"]];
+const TABS = [["overview","Overview"],["endpoints","Entry points"],["flows","Flows"],["envs","Environments"],["pipeline","Pipeline"],["deps","Dependencies"],["prompt","Copilot prompt"]];
 $("#tabs").innerHTML = TABS.map(([k, t]) => `<button data-t="${k}">${t}</button>`).join("");
 $("#tabs").onclick = ev => { const t = ev.target.dataset.t; if (t) show(t); };
 function show(t) {
@@ -3395,10 +4293,16 @@ function renderOverview() {
       ${!m.description && !m.readme ? `<p class="muted small">No description or README found. Use the Copilot prompt tab for a summary.</p>` : ""}
       <div class="chips">${(m.stack || []).map(s => `<span class="chip">${esc(s)}</span>`).join("")}</div>
       <div class="chips">${counts}</div>
-      ${facts ? `<div class="kv" style="margin-top:8px">${facts}</div>` : ""}</div>`;
+      ${facts ? `<div class="kv" style="margin-top:8px">${facts}</div>` : ""}
+</div>`;
   }).join("");
   const envs = D.env.order.filter(e => e !== "default");
-  el.innerHTML = `<div class="grid">${mods}</div>
+  const cmds = D.modules.filter(m => (m.commands || []).length).map(m => `<details${MULTI ? "" : " open"} class="fam"><summary>How to run it${MULTI ? " · " + esc(m.name) : ""} <span class="muted small">(${m.commands.length} commands)</span></summary><div class="body">
+      <p class="muted small" style="margin:0 0 6px">Commands you type in a terminal at the project folder. <b>What it does</b> is a plain-words explanation, <b>Runs</b> is the real command behind the shortcut, <b>Defined in</b> is the file and line where you find it.</p>
+      <table><thead><tr><th>Command</th><th style="min-width:260px">What it does</th><th style="min-width:280px">Runs</th><th>Defined in</th></tr></thead><tbody>
+      ${m.commands.map(c => `<tr><td class="mono small" style="white-space:nowrap">${esc(c.cmd)}</td><td class="small">${esc(c.what)}</td><td class="v">${esc(c.runs || "–")}</td><td class="mono small" style="white-space:nowrap">${esc(c.source)}</td></tr>`).join("")}</tbody></table></div></details>`).join("");
+  el.innerHTML = `<div class="grid">${mods}</div>${cmds}
+    ${(D.pipelines || []).map(p => `<div class="note">Pipeline <span class="mono">${esc(p.files[0])}</span>: ${p.stages.length} stages (${esc(p.stages.map(x => x.name).join(" › "))}), ${p.jobs.length} jobs in this repo${p.includes.some(i => i.type !== "local") ? ", more from " + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) : ""}. <a onclick="show('pipeline')" style="color:var(--accent);cursor:pointer">Open the Pipeline tab</a></div>`).join("")}
     ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
     <h2>Architecture</h2>
     <p class="muted small" style="margin:0 0 6px">Each box is a class, page, Terraform stack/module or external system. Click a box that has entry points (controller, page, Terraform stack) to open its flow; click any other box to see where it is coded.</p>
@@ -3506,7 +4410,8 @@ function openFlow(i, keepTrail) {
     showNode(n.id);
   }});
   if (!synth) $("#fl-info").dataset.tf = "1";
-  $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
+  $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
+      e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
   $("#fl-mm").onclick = ev => copy(mermaid(nodes, edges), ev.target);
   $("#fl-tx").onclick = ev => copy(entryLabel(e) + "\n" + edges.map(([a, b, l]) => `  ${nodes.find(n => n.id === a).label} -> ${nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}`).join("\n"), ev.target);
 }
@@ -3558,10 +4463,13 @@ function mermaid(nodes, edges) {
 }
 
 // ---------- environments ----------
+const ENV_ORDER = ["default", "local", "dev", "review", "int", "test", "qa", "sit", "uat", "stage", "preprod", "perf", "sandbox", "prod"];
+const envRank = e => { const i = ENV_ORDER.indexOf(e); return i < 0 ? 50 : i; };
 function renderEnvs() {
   const el = $("#t-envs");
   const E = D.env, envs = E.order;
-  if (!E.families.length && !E.ci.length) { el.innerHTML = `<div class="empty">No configuration files or deploy environments found.</div>`; return; }
+  const PIPE = D.pipelines || [];
+  if (!E.families.length && !E.ci.length && !PIPE.length && !(E.tf_required || []).length) { el.innerHTML = `<div class="empty">No configuration files, pipeline or deploy environments found.</div>`; return; }
   const cell = c => c ? `<td class="v${c.own ? "" : " inh"}" title="${c.own ? "set in this environment" : "inherited from default"}">${esc(c.v)}</td>` : `<td class="muted">–</td>`;
   // key facts table
   const rows = {};
@@ -3571,6 +4479,10 @@ function renderEnvs() {
     rows[k].vals[env] = {v: f.value, own: f.own};
   }));
   const factRows = Object.values(rows).sort((a, b) => (a.module + a.tag + a.key).localeCompare(b.module + b.tag + b.key));
+  const pipeEnv = PIPE.filter(p => Object.keys(p.envs).length).map(p => `<h3>From the pipeline (${esc(p.files[0])})</h3>
+    <p class="muted small" style="margin:0 0 6px">Environments found from stage and job names. Jobs marked "from include" are defined outside this repository${p.includes.some(i => i.type !== "local") ? " (" + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) + ")" : ""}. See the Pipeline tab for details.</p>
+    <table><thead><tr><th>Environment</th><th>Stages</th><th>Jobs in this repo</th><th>Jobs from include</th><th>Manual?</th><th>URLs and hosts</th></tr></thead><tbody>
+    ${Object.entries(p.envs).sort((a, b) => envRank(a[0]) - envRank(b[0])).map(([env, v]) => `<tr><td><b>${esc(env)}</b></td><td class="mono small">${esc(v.stages.join(", ") || "–")}</td><td class="mono small">${esc(v.jobs.join(", ") || "–")}</td><td class="mono small">${esc(v.external_jobs.join(", ") || "–")}</td><td>${v.manual ? "manual" : "–"}</td><td class="v">${esc([...new Set(v.urls)].join("  ") || "–")}</td></tr>`).join("")}</tbody></table>`).join("");
   const ci = E.ci.length ? `<table><thead><tr><th>Environment</th><th>Deploy job</th><th>URL</th><th>When</th><th>GitLab name</th></tr></thead><tbody>
     ${E.ci.map(c => `<tr><td><b>${esc(c.env)}</b></td><td class="mono">${esc(c.job)}</td><td class="v">${esc(c.url || "–")}</td><td>${esc(c.when || "auto")}</td><td class="mono small">${esc(c.name)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">No environment: blocks found in .gitlab-ci.yml.</p>`;
   const useful = E.useful.length ? `<h3>URLs to try</h3><p class="muted small" style="margin:0 0 6px">Built from the deploy URL plus the context path of that environment. Variables like $CI_COMMIT_REF_SLUG are your branch name.</p>
@@ -3588,7 +4500,7 @@ function renderEnvs() {
   el.innerHTML = `
     <div class="chips">${envs.map(e => `<span class="chip"><b>${esc(e)}</b></span>`).join("")}</div>
     <div class="note small">Italic grey values are inherited from the default file (application.yml, .env …); normal values are set in that environment's own file. Secrets are hidden.</div>
-    <h2>Where each environment runs</h2><div class="card">${ci}${useful}</div>
+    <h2>Where each environment runs</h2><div class="card">${E.ci.length || !pipeEnv ? ci : ""}${pipeEnv}${useful}</div>
     <h2>Key values by environment</h2><p class="muted small" style="margin:0 0 6px">URLs, hosts, context paths, ports and topics found in the configuration.</p>
     <div class="card" style="padding:0;overflow:auto">${factRows.length ? `<table><thead><tr><th>Module</th><th>Key</th>${envs.map(e => `<th>${esc(e)}</th>`).join("")}</tr></thead><tbody>
       ${factRows.map(r => `<tr><td class="small">${esc(r.module)}</td><td class="mono small">${esc(r.key)}<span class="tag">${esc(r.tag)}</span></td>${envs.map(e => cell(r.vals[e])).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">No URLs or hosts found.</div>`}</div>
@@ -3606,6 +4518,58 @@ function renderEnvs() {
   };
   $("#env-q").oninput = filt; $("#env-diff").onchange = filt;
 }
+
+// ---------- pipeline ----------
+function renderPipeline() {
+  const el = $("#t-pipeline"), P = D.pipelines || [], K = D.docker || [];
+  if (!P.length && !K.length) { el.innerHTML = `<div class="empty">No .gitlab-ci.yml or Dockerfile found.</div>`; return; }
+  const shortInc = i => i.value.split("/").pop();
+  el.innerHTML = P.map((p, pi) => {
+    const remote = p.includes.filter(i => i.type !== "local");
+    const inc = p.includes.length ? `<table><thead><tr><th>Type</th><th>Source</th><th>Inputs / details</th><th>Where</th></tr></thead><tbody>${p.includes.map(i => `<tr><td>${esc(i.type)}</td><td class="v">${esc(i.value)}</td><td class="small mono">${esc(Object.entries(Object.assign({}, i.inputs, i.extra)).map(([k, v]) => k + " = " + v).join("\n") || "–").replace(/\n/g, "<br>")}</td><td class="mono small">${esc(i.file)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">No includes.</p>`;
+    const extByStage = {};
+    p.jobs.forEach(j => j.needs.concat(j.dependencies).forEach(n => { if (p.external_needs[n]) { (extByStage[j.stage] = extByStage[j.stage] || new Set()).add(n); } }));
+    const cols = p.stages.map(st => {
+      const jobs = p.jobs.map((j, ji) => [j, ji]).filter(([j]) => j.stage === st.name);
+      const ext = [...(extByStage[st.name] || [])];
+      return `<div class="stage"><h4>${esc(st.name)}${st.env ? `<span class="badge env">${esc(st.env)}</span>` : ""}</h4>
+        <div class="muted small">${jobs.length} job${jobs.length === 1 ? "" : "s"} here${st.external ? " · jobs come from an include" : ""}</div>
+        ${jobs.map(([j, ji]) => `<div class="job" onclick="showJob(${pi},${ji})"><div class="mono"><b>${esc(j.name)}</b>${j.manual ? '<span class="badge">manual</span>' : ""}</div><div class="muted small">${esc(base(j.file))}:${j.line}${j.needs.length ? " · needs " + esc(j.needs.join(", ")) : ""}</div></div>`).join("")}
+        ${ext.map(n => `<div class="job ext" title="Defined outside this repository"><div class="mono">${esc(n)}</div><div class="small">from include${remote.length ? ": " + esc(remote.map(shortInc).join(", ")) : ""}</div></div>`).join("")}
+        ${!jobs.length && !ext.length && st.external ? `<div class="job ext"><div class="small">Jobs defined in ${esc(remote.map(shortInc).join(", "))}</div></div>` : ""}</div>`;
+    }).join(`<div class="arrow">›</div>`);
+    const vars = Object.keys(p.variables).length ? `<div class="kv">${Object.entries(p.variables).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : `<p class="muted small">None.</p>`;
+    return `<h2>${esc(p.files[0])}${MULTI ? ` <span class="muted small">${esc(p.module)}</span>` : ""}</h2>
+      <div class="note small">${p.stages.length} stages run left to right. ${p.jobs.length} job${p.jobs.length === 1 ? " is" : "s are"} defined in this repository (${esc(p.files.join(", "))}).
+      ${remote.length ? `The other jobs come from ${remote.length === 1 ? "an include" : remote.length + " includes"} (${esc(remote.map(i => i.type + " " + shortInc(i)).join(", "))}), so their scripts are not in this repo: dashed boxes show what this repo knows about them.` : ""} Click a job for its script, rules, variables and where it is defined.</div>
+      <div class="stages">${cols}</div>
+      <h3>Includes</h3><div class="card" style="padding:0;overflow:auto">${inc}</div>
+      <h3>Pipeline variables</h3><div class="card">${vars}</div>`;
+  }).join("") + (K.length ? `<h2>Container image (Dockerfile)</h2>` + K.map(k => `<div class="card"><div class="small muted">${esc(k.module)}</div>${locBox(k.file, k.stages[0] && k.stages[0].line)}
+    <div class="kv"><div>Build stages</div><div class="mono">${k.stages.map(s => esc(s.image) + (s.name ? " (as " + esc(s.name) + ")" : "") + " · line " + s.line).join("<br>")}</div>
+    <div>Ports (EXPOSE)</div><div class="mono">${esc(k.expose.join(", ") || "–")}</div>
+    <div>Starts with</div><div class="mono">${esc(k.entrypoint || "")} ${esc(k.cmd || "") || "–"}</div>
+    <div>Work dir</div><div class="mono">${esc(k.workdir || "–")}</div>
+    <div>ENV</div><div class="mono">${k.env.map(x => esc(x.name + "=" + x.value)).join("<br>") || "–"}</div>
+    <div>Build args</div><div class="mono">${k.args.map(x => esc(x.name + (x.value ? "=" + x.value : ""))).join("<br>") || "–"}</div></div></div>`).join("") : "");
+}
+function showJob(pi, ji) {
+  const p = D.pipelines[pi], j = p.jobs[ji];
+  const row = (k, v) => v ? `<div>${esc(k)}</div><div class="mono">${v}</div>` : "";
+  openDrawer(`<div class="small muted">CI job · stage ${esc(j.stage)}${j.env ? " · environment " + esc(j.env) : ""}</div>
+    <h2 style="margin:4px 0 6px" class="mono">${esc(j.name)}</h2>
+    <h3>Where it is defined</h3>${locBox(j.file, j.line)}
+    <div class="kv">${row("Runs", j.manual ? "manually (someone clicks play)" : esc(j.when || "automatically"))}
+    ${row("Image", esc(j.image))}${row("Extends", esc(j.extends.join(", ")))}
+    ${row("Needs", j.needs.map(n => esc(n) + (p.external_needs[n] ? " <span class='tag'>defined outside this repo</span>" : "")).join("<br>"))}
+    ${row("Environment", esc([j.environment.name, j.environment.url].filter(Boolean).join(" · ")))}
+    ${row("Trigger", esc(j.trigger))}${row("Artifacts", esc(j.artifacts.join(", ")))}${row("Runner tags", esc(j.tags.join(", ")))}
+    ${row("Only / except", esc(j.only.concat(j.except.map(x => "not " + x)).join(", ")))}</div>
+    ${j.rules.length ? `<h3>Rules (when it runs)</h3><table><thead><tr><th>if / changes</th><th>then</th></tr></thead><tbody>${j.rules.map(r => `<tr><td class="v">${esc(r.if || r.changes || r.exists || "always")}</td><td>${esc(r.when || "run")}</td></tr>`).join("")}</tbody></table>` : ""}
+    ${Object.keys(j.variables).length ? `<h3>Variables</h3><div class="kv">${Object.entries(j.variables).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : ""}
+    ${j.script.length ? `<h3>Script</h3><pre>${esc(j.script.join("\n"))}</pre>` : `<p class="muted small">No script in this repo (it may come from an included template).</p>`}`);
+}
+window.showJob = showJob;
 
 // ---------- dependencies ----------
 function renderDeps() {
@@ -3625,7 +4589,7 @@ function renderPrompt() {
   $("#pr-copy").onclick = ev => copy(D.prompt, ev.target);
 }
 
-renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderDeps(); renderPrompt();
+renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderPipeline(); renderDeps(); renderPrompt();
 const h = location.hash.slice(1);
 if (h.startsWith("flows:g:")) openGroup(decodeURIComponent(h.slice(8)));
 else if (h.startsWith("flows:")) openFlow(+h.slice(6));
