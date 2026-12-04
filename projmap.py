@@ -2,18 +2,14 @@
 """
 projmap.py - map a project so you understand it before you touch it.
 
-Reads Spring Boot (Java/Kotlin), React (React Router / Next.js), Go and Terraform projects
+Reads a Spring Boot (Java/Kotlin), React (React Router / Next.js) or Go project
 and writes ONE offline HTML page with:
 
-  Overview      what the project is, stack, ports, every command explained ("How to run it"),
-                and a clickable architecture diagram
+  Overview      what the project is, stack, ports, a clickable architecture diagram
   Endpoints     every REST endpoint / UI route / Kafka listener / scheduled job
-  Flows         one diagram (or tree) per endpoint: controller -> service -> repository -> DB / HTTP / Kafka;
-                for Terraform: root stack -> module calls -> module code -> resources (click to drill down)
+  Flows         one diagram per endpoint: controller -> service -> repository -> DB / HTTP / Kafka
   Environments  every environment (review, test, prod, ...) side by side: URLs, context
                 paths, ports, env vars, deploy URLs from .gitlab-ci.yml (secrets hidden)
-  Pipeline      .gitlab-ci.yml stages and jobs (including what comes from includes/components),
-                and the Dockerfile (base images, ports, start command)
   Dependencies  declared libraries and versions
 
 No AI and no network: it reads the source and config files with fixed patterns.
@@ -36,7 +32,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.4"
+VERSION = "1.5"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -380,9 +376,22 @@ class Model:
             node = self.nodes[n]
             if node["kind"] in self.IMPORTANT or ":mod:" in n:
                 continue
-            if all(self.nodes[p]["group"] == node["group"] for p in parents[n]) and not important(n):
+            if important(n):
+                continue
+            same_group = all(self.nodes[p]["group"] == node["group"] for p in parents[n])
+            if same_group or self.is_utility(node) or len(set(parents[n])) >= 3:
                 out.append(n)
         return out
+
+    UTIL_WORDS = {"util", "utils", "utility", "utilities", "helper", "helpers", "common", "shared", "log", "logs",
+                  "logger", "logging", "errors", "error", "constants", "consts", "format", "formatter", "formatters",
+                  "validation", "validator", "validators", "lib", "misc", "tools", "strings", "conv", "convert"}
+
+    def is_utility(self, node):
+        """Utility code (util/helpers/common/logging/... package, module or class): folded like helpers."""
+        name = (node.get("group") or "") + " " + node["label"].split("(")[0].rsplit(".", 1)[0]
+        words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", re.sub(r"\d", " ", name))
+        return any(w.lower() in self.UTIL_WORDS for w in words)
 
     def overview(self):
         """Aggregate method-level nodes into groups (classes, modules, external systems)."""
@@ -1366,8 +1375,15 @@ class GoAnalyzer:
                 continue
             body_end = match_close(m, body_open)
             params = {}
-            for pm2 in re.finditer(r"(\w+)\s+\*?(?:(\w+)\.)?(\w+)", s[p_open + 1:p_close]):
-                params[pm2.group(1)] = (pm2.group(2), pm2.group(3))
+            pending = []  # Go groups params: (m, u string) -> both are strings
+            for part in split_args(s[p_open + 1:p_close] + ")"):
+                pm2 = re.match(r"\s*(\w+)\s+(?:\.\.\.)?[*\[\]]*(?:(\w+)\.)?(\w+)", part)
+                if pm2:
+                    for pn in pending + [pm2.group(1)]:
+                        params[pn] = (pm2.group(2), pm2.group(3))
+                    pending = []
+                elif re.fullmatch(r"\s*\w+\s*", part):
+                    pending.append(part.strip())
             info = {"file": f, "pkg": pkg, "recv_var": recv_var, "recv_type": recv_type, "name": name,
                     "start": fm.start(), "body": (body_open, body_end), "line": f["L"].at(fm.start()),
                     "params": params, "sig": s[fm.start():body_open].strip()}
@@ -1445,13 +1461,19 @@ class GoAnalyzer:
                     if '"' not in a and "`" not in a:
                         continue
                     url = go_url(w["expr"]).replace("{%s}" % w["param"], go_url(a))
-                    nid = f"{self.module}:http:{w['verb']}:{url}"
+                    verb = w["verb"]
+                    vi = w.get("verb_idx")
+                    if vi is not None and len(args) > vi:
+                        cand = re.sub(r"^http\.Method", "", args[vi].strip()).strip('"').upper()
+                        if cand in HTTP_VERBS:
+                            verb = cand
+                    nid = f"{self.module}:http:{verb}:{url}"
                     host = re.match(r"https?://[^/]+|\{[^}]+\}", url)
                     line = f["L"].at(bs + cm.start())
-                    self.m.node(nid, f"HTTP {w['verb']} {url}", "http", f["rel"], line,
+                    self.m.node(nid, f"HTTP {verb} {url}" if verb != "HTTP" else f"HTTP {url}", "http", f["rel"], line,
                                 group=host.group(0) if host else "External HTTP", module=self.module,
                                 detail=f"called from {f['rel']}:{line}, sent through {w['name']}()", hint=f"via {w['name']}()")
-                    self.m.edge(cid, nid, w["verb"])
+                    self.m.edge(cid, nid, verb)
                     done = True
             if done:
                 self.m.edges.pop((w["src"], w["generic"]), None)
@@ -1530,14 +1552,14 @@ class GoAnalyzer:
             self.m.node(nid, f"{table} (gorm)", "db", group="Database", module=self.module, detail="GORM model/table")
             self.m.edge(src_id, nid)
         for em in re.finditer(r"http\.(Get|Post|Head|PostForm)\(\s*", bm):
-            self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]), info)
+            self._http(src_id, em.group(1).upper().replace("POSTFORM", "POST"), first_arg(bsrc[em.end():em.end() + 300]), info)
         for em in re.finditer(r"http\.NewRequest(?:WithContext)?\(\s*", bm):
             parts = split_args(bsrc[em.end():em.end() + 400])
             if "ctx" in parts[0].lower() or "context" in parts[0].lower():
                 parts = parts[1:]
             if len(parts) >= 2:
-                verb = re.sub(r"^http\.Method", "", parts[0]).strip('"').upper()
-                self._http(src_id, verb, parts[1], info)
+                verb = re.sub(r"^http\.Method", "", parts[0]).strip('"')
+                self._http(src_id, verb.upper() if verb.upper() in HTTP_VERBS else verb, parts[1], info)
         for em in re.finditer(r"\.R\(\)[\s\S]{0,200}?\.(Get|Post|Put|Delete|Patch)\(\s*", bm):
             self._http(src_id, em.group(1).upper(), first_arg(bsrc[em.end():em.end() + 300]), info)
         for em in re.finditer(r"\bTopic:\s*([^,}\n]+)", bsrc):
@@ -1548,6 +1570,10 @@ class GoAnalyzer:
 
     def _http(self, src_id, verb, expr, info=None):
         url = go_url(expr)
+        verb_param = None
+        if verb not in HTTP_VERBS:
+            # method comes from a variable (e.g. a request-builder helper): show it as plain HTTP
+            verb_param, verb = verb, "HTTP"
         nid = f"{self.module}:http:{verb}:{url}"
         if info:
             names = list(info["params"])
@@ -1555,13 +1581,15 @@ class GoAnalyzer:
             for idx, pn in enumerate(names):
                 if pn in idents:
                     self.wrappers.append({"src": src_id, "name": info["name"], "idx": idx, "param": pn,
-                                          "verb": verb, "expr": expr, "generic": nid})
+                                          "verb": verb, "expr": expr, "generic": nid,
+                                          "verb_idx": names.index(verb_param) if verb_param in names else None})
                     break
         host = re.match(r"https?://[^/]+", url)
         base = re.match(r"\{(\w+)\}", url)
         grp = host.group(0) if host else (f"{{{base.group(1)}}}" if base else "External HTTP")
-        self.m.node(nid, f"HTTP {verb} {url}", "http", group=grp, module=self.module, detail=f"Go HTTP call: {expr[:120]}")
-        self.m.edge(src_id, nid, verb)
+        self.m.node(nid, f"HTTP {verb} {url}" if verb != "HTTP" else f"HTTP {url}", "http", group=grp,
+                    module=self.module, detail=f"Go HTTP call: {expr[:120]}")
+        self.m.edge(src_id, nid, verb if verb != "HTTP" else "")
 
     # ---------------- routes ----------------
     def _router_vars(self, info):
@@ -1704,6 +1732,9 @@ class GoAnalyzer:
         self.m.node(nid, expr.strip()[:60] or "handler", "controller", f["rel"], info["line"],
                     module=self.module, detail="handler expression not resolved to a function")
         return nid
+
+
+HTTP_VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 
 
 def go_url(expr):
@@ -4180,6 +4211,9 @@ input[type=search]{min-width:260px}
 .diagram svg{display:block}
 .zoom{position:sticky;top:8px;left:8px;float:left;display:flex;gap:4px;z-index:2;margin:8px}
 .zoom .btn{padding:2px 8px}
+.gfull{position:fixed!important;inset:0;z-index:1000;background:var(--bg,#f6f7f9);overflow:auto!important;max-height:none!important;height:100vh!important;width:100vw!important;margin:0!important;border-radius:0!important}
+.gfull .zoom{position:fixed;top:10px;left:10px}
+.gpan{cursor:grab}.gpan.drag{cursor:grabbing;user-select:none}
 .legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin:8px 0}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 svg.focus g.node{opacity:.16}svg.focus g.node.on{opacity:1}svg.focus path.edge{opacity:.05}svg.focus path.edge.on{opacity:1;stroke:var(--accent);stroke-width:1.8}svg.focus text.elbl{opacity:.1}svg.focus text.elbl.on{opacity:1}
@@ -4294,7 +4328,8 @@ function drawGraph(host, nodes, edges, opts) {
   opts = opts || {};
   host.innerHTML = "";
   if (!nodes.length) { host.innerHTML = `<div class="empty">Nothing to draw.</div>`; return; }
-  const n0 = nodes.length;
+  nodes = nodes.slice();
+  let n0 = nodes.length;
   const idx = new Map(nodes.map((n, i) => [n.id, i]));
   const out = nodes.map(() => []), inn = nodes.map(() => []);
   const E = [];
@@ -4312,6 +4347,23 @@ function drawGraph(host, nodes, edges, opts) {
   order.reverse();
   const rank = new Array(n0).fill(0);
   order.forEach(u => out[u].forEach(v => { if (!back.has(u + ">" + v)) rank[v] = Math.max(rank[v], rank[u] + 1); }));
+  // a shared end box (called from several depths) gets a copy next to each short caller, so
+  // no caller needs a long line across the diagram; copies are drawn dashed
+  if (opts.split !== false) {
+    const orig = n0;
+    for (let v = 0; v < orig; v++) {
+      if (out[v].length || inn[v].length < 2) continue;
+      inn[v].filter(u => !back.has(u + ">" + v) && rank[v] - rank[u] > 1).forEach(u => {
+        const c = nodes.length;
+        nodes.push(Object.assign({}, nodes[v], {_copy: true}));
+        out.push([]); inn.push([u]); rank[c] = rank[u] + 1; order.push(c);
+        out[u] = out[u].map(x => x === v ? c : x);
+        inn[v] = inn[v].filter(x => x !== u);
+        E.forEach(e => { if (e.u === u && e.v === v) e.v = c; });
+      });
+    }
+    n0 = nodes.length;
+  }
   // long edges get a waypoint in every column they cross, so they run in their own lane
   // between the boxes instead of straight across them
   let total = n0;
@@ -4340,7 +4392,7 @@ function drawGraph(host, nodes, edges, opts) {
   const H = 50, VG = 16, DH = 6, HG = 80, PAD = 24;
   const W = [], HH = [];
   for (let i = 0; i < total; i++) {
-    if (i < n0) { const n = nodes[i]; W[i] = Math.min(300, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)); HH[i] = H; }
+    if (i < n0) { const n = nodes[i]; W[i] = Math.min(340, Math.max(150, Math.max(tw(trunc(n.label, 40), F1), tw(trunc(n.sub || "", 46), F2)) + 34)); HH[i] = H; }
     else { W[i] = 0; HH[i] = DH; }
   }
   const colW = layers.map(L => Math.max(40, ...L.map(v => W[v])));
@@ -4377,32 +4429,49 @@ function drawGraph(host, nodes, edges, opts) {
   nodes.forEach((n, i) => {
     const c = kc(n.kind);
     svg += `<g class="node${n.id === opts.selected ? " sel" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
-      <title>${esc(n.title || n.label)}</title>
-      <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"/>
+      <title>${esc((n.title || n.label) + (n._copy ? " (same box, repeated next to this caller)" : ""))}</title>
+      <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"${n._copy ? ' stroke-dasharray="5 3"' : ""}/>
       <rect width="6" height="${H}" rx="3" fill="${c}"/>
       <text x="16" y="21" style="font:${F1}" fill="var(--ink)">${esc(trunc(n.label, 40))}</text>
       <text x="16" y="38" style="font:${F2}" fill="var(--muted)">${esc(trunc(n.sub || "", 46))}</text></g>`;
   });
   svg += "</svg>";
-  host.innerHTML = `<div class="zoom"><button class="btn" data-z="1.2">+</button><button class="btn" data-z="0.83">&minus;</button><button class="btn" data-z="0">fit</button></div>` + svg;
+  host.innerHTML = `<div class="zoom"><button class="btn" data-z="1.2" title="Zoom in">+</button><button class="btn" data-z="0.83" title="Zoom out">&minus;</button><button class="btn" data-z="0" title="Fit the whole diagram">fit</button><button class="btn" data-full="1" title="Full screen (Esc to close)">${host.classList.contains("gfull") ? "Exit full screen" : "&#x26F6; Full screen"}</button></div>` + svg;
+  host.classList.add("gpan");
   const s = host.querySelector("svg");
   let scale = 1;
   const apply = () => { s.setAttribute("width", width * scale); s.setAttribute("height", height * scale); };
-  host.querySelector(".zoom").onclick = ev => {
-    const z = parseFloat(ev.target.dataset.z); if (isNaN(z)) return;
-    scale = z === 0 ? Math.min(1, (host.clientWidth - 20) / width) : Math.max(0.3, Math.min(2.5, scale * z)); apply();
+  const fitScale = () => Math.min(host.classList.contains("gfull") ? 1.5 : 1, (host.clientWidth - 20) / width, host.classList.contains("gfull") ? (host.clientHeight - 60) / height : 99);
+  const setFull = on => {
+    host.classList.toggle("gfull", on);
+    document.body.style.overflow = on ? "hidden" : "";
+    host.querySelector("[data-full]").innerHTML = on ? "Exit full screen" : "&#x26F6; Full screen";
+    scale = on ? Math.max(0.3, fitScale()) : Math.max(0.8, Math.min(1, (host.clientWidth - 20) / width)); apply();
   };
-  if (width > host.clientWidth - 20 && host.clientWidth > 200) { scale = Math.max(0.8, (host.clientWidth - 20) / width); apply(); }
+  if (!window._gfullEsc) { window._gfullEsc = true; document.addEventListener("keydown", ev => { if (ev.key === "Escape") document.querySelectorAll(".gfull [data-full]").forEach(b => b.click()); }); }
+  // drag empty space to move around a big diagram
+  let drag = null;
+  host.onmousedown = ev => { if (ev.target.closest("g.node,.zoom")) return; drag = {x: ev.clientX, y: ev.clientY, l: host.scrollLeft, t: host.scrollTop, moved: false}; };
+  host.onmousemove = ev => { if (!drag) return; const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) > 4) { drag.moved = true; host.classList.add("drag"); } host.scrollLeft = drag.l - dx; host.scrollTop = drag.t - dy; };
+  host.onmouseup = host.onmouseleave = () => { if (drag && drag.moved) host._noclick = true; drag = null; host.classList.remove("drag"); };
+  host.querySelector(".zoom").onclick = ev => {
+    if (ev.target.dataset.full) { setFull(!host.classList.contains("gfull")); return; }
+    const z = parseFloat(ev.target.dataset.z); if (isNaN(z)) return;
+    scale = z === 0 ? Math.max(0.2, fitScale()) : Math.max(0.2, Math.min(2.5, scale * z)); apply();
+  };
+  if (host.classList.contains("gfull")) { scale = Math.max(0.3, fitScale()); apply(); }
+  else if (width > host.clientWidth - 20 && host.clientWidth > 200) { scale = Math.max(0.8, (host.clientWidth - 20) / width); apply(); }
   // focus: clicking a box keeps only its path (what leads to it and what it reaches)
   const reach = (start, adj) => { const seen = new Set([start]), q = [start]; while (q.length) { const c = q.shift(); adj[c].forEach(n => { if (!seen.has(n)) { seen.add(n); q.push(n); } }); } return seen; };
   const clearFocus = () => { s.classList.remove("focus"); s.querySelectorAll(".on").forEach(x => x.classList.remove("on")); };
   const focus = i => {
-    const keep = new Set([...reach(i, out), ...reach(i, inn)]);
+    const keep = new Set();
+    nodes.forEach((n, j) => { if (n.id === nodes[i].id) { reach(j, out).forEach(x => keep.add(x)); reach(j, inn).forEach(x => keep.add(x)); } });
     s.classList.add("focus");
     s.querySelectorAll("g.node").forEach(g => g.classList.toggle("on", keep.has(+g.dataset.i)));
     s.querySelectorAll("path.edge,text.elbl").forEach(p => p.classList.toggle("on", keep.has(+p.dataset.u) && keep.has(+p.dataset.v)));
   };
-  s.querySelector("rect.bg").onclick = clearFocus;
+  s.querySelector("rect.bg").onclick = () => { if (host._noclick) { host._noclick = false; return; } clearFocus(); };
   s.querySelectorAll("g.node").forEach(g => {
     const i = +g.dataset.i;
     g.onclick = () => { s.querySelectorAll("g.node.sel").forEach(x => x.classList.remove("sel")); g.classList.add("sel"); if (opts.focus !== false) focus(i); opts.onClick && opts.onClick(nodes[i]); };
@@ -4444,7 +4513,7 @@ function renderFlow(nodes, edges, roots, helperIds, onClick, opts) {
   if (FLOW_VIEW === "tree") drawTree($("#fl-diagram"), ns, es, roots, onClick);
   else drawGraph($("#fl-diagram"), ns, es, Object.assign({onClick}, opts || {}));
   const note = $("#fl-hidden");
-  if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They sit in the same class or package as their caller and lead to no database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
+  if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They are small functions next to their caller, shared utility code (util, common, logging…) or functions called from many places, and none of them leads to a database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
   return {nodes: ns, edges: es};
 }
 function legend(kinds) {
@@ -4526,7 +4595,7 @@ function renderOverview() {
     ${(D.pipelines || []).map(p => `<div class="note">Pipeline <span class="mono">${esc(p.files[0])}</span>: ${p.stages.length} stages (${esc(p.stages.map(x => x.name).join(" › "))}), ${p.jobs.length} jobs in this repo${p.includes.some(i => i.type !== "local") ? ", more from " + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) : ""}. <a onclick="show('pipeline')" style="color:var(--accent);cursor:pointer">Open the Pipeline tab</a></div>`).join("")}
     ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
     <h2>Architecture</h2>
-    <p class="muted small" style="margin:0 0 6px">Each box is a class, page, Terraform stack/module or external system. Click a box that has entry points (controller, page, Terraform stack) to open its flow; click any other box to see where it is coded.</p>
+    <p class="muted small" style="margin:0 0 6px">How to read it: each box is a whole class (Spring), package (Go), page or module (React), Terraform stack/module, or an outside system; an arrow means "code here calls that". Names in {braces} are outside services, named after the variable that holds their URL (real values per environment are in the Environments tab). "N entry points" says how many endpoints/routes live in that box. Clicking a box highlights everything connected to it and dims the rest. Click a box that has entry points (controller, page, Terraform stack) to open its flow; click any other box to see where it is coded.</p>
     <div class="toolbar"><input type="search" id="ov-q" placeholder="Show only boxes matching… (and their neighbours)">
       ${MULTI ? `<select id="ov-m"><option value="">All modules</option>${D.modules.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>` : ""}
       <span class="muted small" id="ov-n"></span></div>
@@ -4563,14 +4632,14 @@ function renderEndpoints() {
     <select id="ep-m"><option value="">All modules</option>${D.modules.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>
     <button class="btn" id="ep-copy">Copy as Markdown</button><span class="muted small" id="ep-n"></span></div>
     <div class="note small">Paths are as declared in the code. For Spring Boot the deployed URL also has the context path per environment (see Environments). For Terraform, each root stack (where you run plan/apply) and each reusable module is an entry point.</div>
-    <div class="card" style="padding:0;overflow:auto"><table><thead><tr><th>Type</th><th>Method</th><th>Path</th><th>Handler</th><th>File</th><th>Steps</th><th>Module</th></tr></thead><tbody id="ep-body"></tbody></table></div>`;
+    <div class="card" style="padding:0;overflow:auto"><table><thead><tr><th>Type</th><th>Method</th><th>Path</th><th>Handler</th><th>File</th><th title="Boxes in the flow diagram: everything this entry point reaches. Helper functions (hidden in the diagram by default) are counted separately.">Flow size</th><th>Module</th></tr></thead><tbody id="ep-body"></tbody></table></div>`;
   const draw = () => {
     const q = $("#ep-q").value.toLowerCase(), t = $("#ep-t").value, m = $("#ep-m").value;
     const rows = D.entries.filter(e => (!t || e.type === t) && (!m || e.module === m) &&
       (!q || [e.method, e.path, e.symbol, e.file, e.type].join(" ").toLowerCase().includes(q)));
     $("#ep-n").textContent = `${rows.length} of ${D.entries.length}`;
     $("#ep-body").innerHTML = rows.map(e => `<tr class="click" onclick="openFlow(${e.i})"><td>${esc(e.type)}</td><td><span class="m ${esc(e.method)}">${esc(e.method)}</span></td>
-      <td class="mono">${esc(e.path)}</td><td class="mono">${esc(e.symbol || "")}</td><td class="mono small">${esc(e.file)}:${e.line}</td><td>${e.flow.nodes.length}</td><td class="small">${esc(e.module)}</td></tr>`).join("") ||
+      <td class="mono">${esc(e.path)}</td><td class="mono">${esc(e.symbol || "")}</td><td class="mono small">${esc(e.file)}:${e.line}</td><td title="${e.flow.nodes.length} boxes in the flow">${e.flow.nodes.length - (e.flow.helpers || []).length}${(e.flow.helpers || []).length ? `<span class="muted small"> + ${e.flow.helpers.length} helper${e.flow.helpers.length === 1 ? "" : "s"}</span>` : ""}</td><td class="small">${esc(e.module)}</td></tr>`).join("") ||
       `<tr><td colspan="7" class="empty">No entry points match.</td></tr>`;
     el._rows = rows;
   };

@@ -53,13 +53,24 @@ is scanned in one run, and all of them appear in the same report.
 
 - **Diagram or Tree:** every flow can be shown as a diagram or as an indented tree (each line one
   step, with its file and line). The tree is often easier for deep flows.
-- **Helper functions are hidden by default:** small functions in the same class or package as
-  their caller that lead to nothing important (no other service, database, API or queue), such as
-  `toDto()`, are folded away and listed under the flow. "Show helper functions" brings them back.
+- **Helper functions are hidden by default:** functions that lead to nothing important (no other
+  service, database, API or queue) are folded away and listed under the flow. That covers small
+  functions next to their caller (`toDto()`), shared utility code (packages,
+  modules or classes named util, helpers, common, logging…) and functions called from many places.
+  "Show helper functions" brings them back.
+- **Shared end boxes are repeated:** when the same box (an HTTP call, a utility function) is
+  called from different depths, it is drawn next to each caller with a dashed border instead of
+  one box with long lines across the whole diagram.
 - **Focus:** clicking a box highlights only its path (what leads to it and what it reaches) and
   fades the rest. Click empty space to clear.
-- Lines that jump over several columns run in their own lane between the boxes instead of
-  crossing them.
+- **Full screen:** the "Full screen" button above every diagram opens it over the whole window
+  (Esc closes it). Drag empty space to move around; + / − / fit zoom.
+- **Request builders:** when a helper like `BuildRequest(method, url)` sends the HTTP call, the
+  method and URL come from each caller, so every client function shows its own call
+  (`HTTP GET {BaseURL}/accounts`) instead of one shared box.
+
+The **Flow size** column on Entry points counts the boxes in each flow, for example
+"23 + 8 helpers".
 
 Each flow can be copied as a Mermaid diagram, which GitLab and GitHub render in Markdown.
 
