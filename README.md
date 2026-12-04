@@ -55,8 +55,7 @@ is scanned in one run, and all of them appear in the same report.
   step, with its file and line). The tree is often easier for deep flows.
 - **Helper functions are hidden by default:** small functions in the same class or package as
   their caller that lead to nothing important (no other service, database, API or queue), such as
-  `roundFloat()` or `toDto()`, are folded away and listed under the flow. "Show helper
-  functions" brings them back.
+  `toDto()`, are folded away and listed under the flow. "Show helper functions" brings them back.
 - **Focus:** clicking a box highlights only its path (what leads to it and what it reaches) and
   fades the rest. Click empty space to clear.
 - Lines that jump over several columns run in their own lane between the boxes instead of
@@ -118,8 +117,8 @@ settings (webpack, vite and similar), Makefiles, Gradle `bootRun` settings and M
 ## Examples
 
 `examples/` holds small sample projects used to test the tool: a Spring Boot service, two React
-apps (`replay-console` has a pipeline that uses a CI/CD component), two Go services (gin with a
-helper-heavy `/summary` flow, and chi with gorilla/mux and `net/http`) and a Terraform repo. All names and values in them are made up.
+apps (`replay-console` has a pipeline that uses a CI/CD component), two Go services (gin, and chi
+with gorilla/mux and `net/http`) and a Terraform repo. All names and values in them are made up.
 Passwords and tokens are obviously fake and are there to check that the report hides them.
 
 Run all of them at once to check a change:
