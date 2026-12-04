@@ -12,7 +12,7 @@ cypress:review:
   stage: review_deploy
   needs: ["deploy:webhost:review"]
   variables:
-    APP_URL: https://apps.review.acme.internal/event-admin
+    APP_URL: https://apps.review.acme.internal/replay-console
 
 cypress:test:
   <<: *cypress
@@ -20,7 +20,7 @@ cypress:test:
   needs:
     - job: deploy:webhost:test
   variables:
-    APP_URL: https://apps.test.acme.internal/event-admin
+    APP_URL: https://apps.test.acme.internal/replay-console
 
 cypress:stage:
   extends: .cypress_base
@@ -30,4 +30,4 @@ cypress:stage:
     - if: '$CI_COMMIT_BRANCH == "main"'
       when: manual
   variables:
-    APP_URL: https://apps.stage.acme.internal/event-admin
+    APP_URL: https://apps.stage.acme.internal/replay-console

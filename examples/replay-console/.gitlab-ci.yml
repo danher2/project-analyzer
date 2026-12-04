@@ -1,7 +1,7 @@
 include:
   - component: $CI_SERVER_FQDN/acme/ci-templates/node-app@2
     inputs:
-      app_name: event-admin-ui
+      app_name: replay-console
       deploy_target: webhost
       node_version: "24"
   - local: ci/cypress.yml
@@ -19,6 +19,6 @@ stages:
 variables:
   WEBHOST_DOMAIN: apps
   PROD_DOMAIN: apps
-  BASE_ROUTE: /event-admin
+  BASE_ROUTE: /replay-console
   TEST_PLAN_ID: "00000"
   DEPLOY_TOKEN: $VAULT_DEPLOY_TOKEN

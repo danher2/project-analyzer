@@ -1,5 +1,5 @@
 {
-  "name": "@acme/event-admin-ui",
+  "name": "@acme/replay-console",
   "version": "3.4.1",
   "description": "Admin UI for replaying failed events",
   "scripts": {
@@ -7,7 +7,7 @@
     "build:all": "cross-env NODE_ENV=production webpack",
     "build:all-test": "cross-env NODE_ENV=production API_BASE=https://events-api.test.acme.internal webpack",
     "proxy": "node proxy.js --target https://events-api.review.acme.internal",
-    "start:ci": "BASE_ROUTE=/event-admin webpack serve --port 3000",
+    "start:ci": "BASE_ROUTE=/replay-console webpack serve --port 3000",
     "test": "jest",
     "before:test:validation": "node scripts/check-env.js",
     "lint": "eslint src --ext .js,.jsx",
@@ -20,7 +20,7 @@
     "pretest": "npm run lint"
   },
   "config": {
-    "basePath": "/event-admin"
+    "basePath": "/replay-console"
   },
   "dependencies": {
     "react": "18.2.0",

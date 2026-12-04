@@ -1,4 +1,4 @@
-# event-admin-ui
+# replay-console
 
 Be sure to check out go/acme-docs and go/acme-apps!
 
