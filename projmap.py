@@ -35,7 +35,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.7"
+VERSION = "1.7.1"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -1298,7 +1298,13 @@ const root = path.resolve(process.argv[2] || ".");
 const extra = process.argv.slice(3);
 
 function findTs() {
-  const tries = [root, ...extra];
+  // typescript.js files projmap already found on this machine come first
+  for (const f of extra) {
+    if (/typescript\.js$/.test(f) && fs.existsSync(f)) {
+      try { return { ts: require(f), from: f }; } catch (e) { /* next */ }
+    }
+  }
+  const tries = [root, ...extra.filter(f => !/\.js$/.test(f))];
   let d = root;
   for (let i = 0; i < 6; i++) { d = path.dirname(d); tries.push(d); }
   for (const t of tries) {
@@ -1737,28 +1743,80 @@ def java_exact(root, module):
     return data
 
 
-def typescript_places():
-    """Where a TypeScript compiler may already be on this machine (besides the project itself)."""
-    places = []
+def _find_files(base, name_tail, max_depth, limit=3):
+    """Files whose path ends with name_tail under base, looking at most max_depth folders down."""
+    found = []
+    base = os.path.abspath(base)
+    if not os.path.isdir(base):
+        return found
+    start = base.rstrip(os.sep).count(os.sep)
+    for d, dirs, files in os.walk(base):
+        depth = d.count(os.sep) - start
+        cand = os.path.join(d, *name_tail.split("/"))
+        if os.path.isfile(cand):
+            found.append(cand)
+            if len(found) >= limit:
+                break
+            dirs[:] = []
+            continue
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("src", "test", "tests", "docs", "locales", "lib", "jbr", "license")]
+    return found
+
+
+def typescript_places(root):
+    """Every typescript.js already on this machine: the project's node_modules (also nested copies
+    that tools like ESLint bring in), a global npm install, VS Code (also its newer versioned
+    folders) and JetBrains IDEs (IntelliJ IDEA Ultimate, WebStorm). Nothing is installed."""
+    tail = "typescript/lib/typescript.js"
+    hits = []
     if os.environ.get("PROJMAP_TYPESCRIPT"):
-        places.append(os.environ["PROJMAP_TYPESCRIPT"])
+        hits.append(os.environ["PROJMAP_TYPESCRIPT"])
+    nm = os.path.join(root, "node_modules")
+    hits += _find_files(nm, tail, 0, 1)                       # node_modules/typescript
+    hits += _find_files(nm, "node_modules/" + tail, 2, 2)     # node_modules/<pkg>/node_modules/typescript
     npm = shutil.which("npm")
     if npm:
         try:
             r = subprocess.run(tool_cmd(npm) + ["root", "-g"], capture_output=True, text=True, timeout=30)
             if r.stdout.strip():
-                places.append(r.stdout.strip())
+                hits += _find_files(r.stdout.strip(), tail, 0, 1)
         except (OSError, subprocess.TimeoutExpired):
             pass
-    home = os.path.expanduser("~")
-    for base in (os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
-        if base:
-            places.append(os.path.join(base, "Programs", "Microsoft VS Code", "resources", "app", "extensions", "node_modules"))
-            places.append(os.path.join(base, "Microsoft VS Code", "resources", "app", "extensions", "node_modules"))
-    places += ["/Applications/Visual Studio Code.app/Contents/Resources/app/extensions/node_modules",
-               "/usr/share/code/resources/app/extensions/node_modules", "/usr/lib/code/extensions/node_modules",
-               os.path.join(home, ".vscode-server", "bin")]
-    return [p for p in places if p and os.path.isdir(p)]
+    bases = []
+    code = shutil.which("code")
+    if code:
+        bases.append(os.path.dirname(os.path.dirname(os.path.realpath(code))))
+    for env in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        b = os.environ.get(env, "")
+        if b:
+            bases += [os.path.join(b, "Programs", "Microsoft VS Code"), os.path.join(b, "Microsoft VS Code"),
+                      os.path.join(b, "Programs", "cursor")]
+    bases += ["/Applications/Visual Studio Code.app/Contents/Resources/app", "/usr/share/code", "/usr/lib/code",
+              "/opt/visual-studio-code", os.path.expanduser("~/.vscode-server/bin")]
+    for b in bases:
+        # resources/app/extensions/node_modules/typescript, also under a <version>/ folder
+        hits += _find_files(b, "extensions/node_modules/" + tail, 4, 1)
+    jb = []
+    for env in ("LOCALAPPDATA", "ProgramFiles"):
+        b = os.environ.get(env, "")
+        if b:
+            jb += [os.path.join(b, "Programs"), os.path.join(b, "JetBrains")]
+    jb += ["/Applications", os.path.expanduser("~/.local/share/JetBrains/Toolbox/apps"), "/opt"]
+    for b in jb:
+        if not os.path.isdir(b):
+            continue
+        for ide in os.listdir(b):
+            if re.search(r"(?i)idea|webstorm|intellij|rider|pycharm|goland", ide):
+                hits += _find_files(os.path.join(b, ide), "external/" + tail, 6, 1)
+    seen, out = set(), []
+    for h in hits:
+        if h and h not in seen and os.path.exists(h):
+            seen.add(h)
+            out.append(h)
+    return out
 
 
 def ts_exact(root, module):
@@ -1775,13 +1833,17 @@ def ts_exact(root, module):
         with open(hp, "w", encoding="utf-8") as fh:
             fh.write(helper_source("ts"))
         say("Reading the React code with the TypeScript parser...")
-        data, why = run_helper([node, hp, os.path.abspath(root)] + typescript_places(), tmp, 900)
+        places = typescript_places(root)
+        if places:
+            say("TypeScript parser found at " + places[0])
+        data, why = run_helper([node, hp, os.path.abspath(root)] + places, tmp, 900)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if not data or "files" not in data:
         why = (data or {}).get("error") or why
         exact_note(module, "React", False, "the TypeScript parser could not be used" + (f": {why}" if why else "")
-                   + ". Run npm install in the project (or install VS Code), then run projmap again")
+                   + ". To fix it once: run  npm install -g typescript  (or set PROJMAP_TYPESCRIPT to any typescript.js),"
+                   " then run projmap again")
         return None
     n_routes = sum(len(F["routes"]) for F in data["files"].values())
     n_calls = sum(len(F["calls"]) for F in data["files"].values())

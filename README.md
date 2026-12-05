@@ -43,7 +43,7 @@ report are the ones in the code, not guesses:
 |---|---|---|
 | Go | the Go type checker (`go/types`, part of Go) | which function every call reaches, including calls through interfaces (all implementations are listed); goroutines, `errgroup`, `defer`, conditions and loops |
 | Spring Boot | the Java compiler (`javac`, part of every JDK) | which method every call reaches (interfaces resolved to their implementations, repositories, Feign clients); endpoint paths built from constants (`@GetMapping(Paths.ITEMS)`); `CompletableFuture`, executors, `@Async`, conditions and loops |
-| React | the TypeScript parser (from the project's `node_modules`, a global install or VS Code; reads `.js` and `.jsx` too) | every `<Route>` and route object with the page it renders, however it is written (`element`, `component`, `render`, children, wrappers, `lazy`/`Loadable`); imports through aliases; calls with `Promise.all`, effects and event handlers |
+| React | the TypeScript parser, found in the project's `node_modules`, a global npm install, VS Code or a JetBrains IDE (it reads `.js` and `.jsx` too). If none has it: `npm install -g typescript` once | every `<Route>` and route object with the page it renders, however it is written (`element`, `component`, `render`, children, wrappers, `lazy`/`Loadable`); imports through aliases; calls with `Promise.all`, effects and event handlers |
 | Terraform | projmap's full HCL reader, plus `terraform validate` when Terraform is installed and the stack was initialised | every reference and `depends_on`, which is all Terraform uses to order its work |
 
 **It only reads.** Nothing is built into the project, started, deployed or downloaded:
