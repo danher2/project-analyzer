@@ -35,7 +35,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -4629,6 +4629,24 @@ def tf_dirs(root):
     return dirs
 
 
+TF_ROLES = {
+    "compute": "Compute (Lambda, containers, servers)", "db": "Databases", "storage": "Storage (S3, disks, registries)",
+    "queue": "Messaging and orchestration", "edge": "Entry and routing (API, load balancers, DNS)",
+    "security": "Security (IAM, KMS, secrets)", "network": "Network", "monitoring": "Monitoring and logs",
+    "tfdata": "Lookups (data sources)", "helper": "Helpers (random, null, time)", "infra": "Other resources",
+}
+
+
+def tf_role(kind):
+    return TF_ROLES.get(kind, TF_ROLES["infra"])
+
+
+def tf_module_kind(source_or_name):
+    """What a module creates, guessed from its name: terraform-aws-lambda-function -> compute."""
+    k = tf_kind("_" + re.sub(r"[-/.]", "_", source_or_name.lower()) + "_")
+    return k if k != "helper" else "infra"
+
+
 TF_PROVIDER_SUFFIX = {"aws", "azurerm", "azure", "google", "gcp", "kubernetes", "helm", "oci", "alicloud", "vsphere", "null", "random"}
 
 
@@ -4784,6 +4802,14 @@ class TerraformAnalyzer:
                 out.append((f"{m.group(6)}.{m.group(7)}", ""))
         return out, uses
 
+    def role_group(self, st, kind, default=None):
+        """Overview box for a resource. Repos with one or two stacks group what a stack creates by role
+        (compute, storage, security...); bigger repos keep one box per stack folder."""
+        if len(self.stacks) <= 2:
+            role = tf_role(kind)
+            return role if len(self.stacks) == 1 else f"{st['name']} · {role}"
+        return default or st["name"]
+
     def stack_node(self, st):
         rel_ = st["rel"]
         sid = f"{self.module}:tf:stack:{rel_}"
@@ -4834,8 +4860,9 @@ class TerraformAnalyzer:
             det = tf_friendly(r["type"]) + (f". Multiple copies via {count}." if count else ".")
             if uses:
                 det += " Uses " + ", ".join(sorted(uses)[:8]) + "."
-            self.m.node(nid, addr, "tfdata" if addr.startswith("data.") else tf_kind(r["type"]), r["file"], r["line"],
-                        group=st["name"], module=self.module, snippet=r["snippet"], symbol=addr, detail=det,
+            kind = "tfdata" if addr.startswith("data.") else tf_kind(r["type"])
+            self.m.node(nid, addr, kind, r["file"], r["line"],
+                        group=self.role_group(st, kind), module=self.module, snippet=r["snippet"], symbol=addr, detail=det,
                         hint=tf_friendly(r["type"]),
                         extra=[{"title": "Settings", "cols": ["Attribute", "Value"],
                                 "rows": [[a, mask_value(a, re.sub(r"\s+", " ", e)[:120])] for a, e, _ in r["attrs"][:40]]}])
@@ -4843,7 +4870,8 @@ class TerraformAnalyzer:
         for name, mc in st["modules"].items():
             nid = self.nid(st, "module." + name)
             det = f"Calls module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "") + "."
-            self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=st["name"], module=self.module,
+            mkind = tf_module_kind(mc["local"] or tf_source_name(mc["source"]) if mc["source"] else name)
+            self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=self.role_group(st, mkind), module=self.module,
                         snippet=mc["snippet"], symbol=f"module.{name}", detail=det,
                         hint="module " + (mc["local"] or mc["source"].split("/")[-2] if "/" in mc["source"] else mc["source"]),
                         extra=[{"title": "Inputs passed to the module", "cols": ["Input", "Value"],
@@ -4869,7 +4897,9 @@ class TerraformAnalyzer:
             elif mc["source"]:
                 ext = f"{self.module}:tf:ext:{mc['source']}"
                 users = [f"module.{n}" for n, x in st["modules"].items() if x["source"] == mc["source"]]
-                self.m.node(ext, tf_source_name(mc["source"]), "module", group="external modules", module=self.module,
+                self.m.node(ext, tf_source_name(mc["source"]), "module",
+                            group=self.role_group(st, tf_module_kind(tf_source_name(mc["source"])), "external modules"),
+                            module=self.module,
                             hint=mc["source"][:60],
                             detail=f"External module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "")
                                    + f". Used by {', '.join(users)}. Its code is not in this repository.")
@@ -4957,7 +4987,7 @@ class TerraformAnalyzer:
             if len(raw) > 1 or folder_env != "default":
                 if folder_env != "default" and set(raw) <= {"default", folder_env}:
                     continue  # covered by the env-folder comparison below
-                self.families.append(self._family(f"{st['rel']}/*.tfvars", raw, files))
+                self.families.append(self._family(f"{st['name']}/*.tfvars", raw, files))
                 envs_found |= set(raw)
         # (b) one folder per environment: compare module inputs, backend, provider and tfvars
         groups = {}
@@ -5021,7 +5051,7 @@ class TerraformAnalyzer:
                             raw.setdefault(e, {}).update(kv)
                         files.append({"path": f"{v['file']}:{v['line']}", "env": "workspace map"})
             if raw:
-                self.families.append(self._family(f"{st['rel']} (values chosen by terraform.workspace)", raw, files))
+                self.families.append(self._family(f"{st['name']} (values chosen by terraform.workspace)", raw, files))
                 envs_found |= set(raw)
         self.envs = envs_found
 
@@ -6811,6 +6841,29 @@ function showGroup(gid) {
 }
 window.showGroup = showGroup;
 
+// the parts inside one overview box (a Terraform role group, a package...) as their own diagram,
+// with the boxes they connect to outside shown dashed for context
+function openParts(gid) {
+  const g = GROUP[gid]; if (!g) return;
+  FLOW_STATE = {group: gid};
+  show("flows");
+  history.replaceState(null, "", "#flows:p:" + encodeURIComponent(gid));
+  renderFlowList();
+  const mem = new Set(g.members);
+  const outside = new Set(), edges = [];
+  (D.edges || []).forEach(([a, b, l]) => {
+    if (mem.has(a) && mem.has(b)) edges.push([a, b, l]);
+    else if (mem.has(a) && D.nodes[b]) { outside.add(b); edges.push([a, b, l]); }
+    else if (mem.has(b) && D.nodes[a] && !/:tf:stack:/.test(a)) { outside.add(a); edges.push([a, b, l]); }
+  });
+  const nodes = flowNodes([...mem]).concat(flowNodes([...outside]).map(n => Object.assign(n, {_copy: true, sub: "outside this group · " + (n.sub || "")})));
+  $("#fl-crumbs").innerHTML = `<a onclick="show('overview')">Overview</a> › <b>${esc(gLabel(g))}</b> <span class="muted">(${mem.size} parts)</span>`;
+  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><b>${esc(g.label)}</b> <span class="muted small"> ${mem.size} parts. Dashed boxes are outside this group: they show what these parts use and what uses them. Click a box to see where it is coded and its settings.</span></div>`;
+  const roots = [...mem].filter(id => !edges.some(([a, b]) => b === id && mem.has(a)));
+  renderFlow(nodes, edges, roots, [], n => showNode(n.id), {edgeLabels: false});
+}
+window.openParts = openParts;
+
 // ---------- overview ----------
 function renderOverview() {
   const el = $("#t-overview");
@@ -6859,7 +6912,8 @@ function drawOverview() {
   if (tooMany) keep = new Set([...keep].slice(0, 150));
   const nodes = D.overview.nodes.filter(g => keep.has(g.id)).map(g => {
     const n = entriesOfGroup(g.id).filter(i => handlerGroup(D.entries[i]) === g.id).length;
-    return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
+    const tfParts = !n && g.members.length > 1 && (D.modules.find(m => m.name === g.module) || {}).kind === "terraform";
+    return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : tfParts ? `${g.members.length} parts · click to open` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
   });
   const edges = D.overview.edges.filter(([a, b]) => keep.has(a) && keep.has(b)).map(([a, b, n]) => [a, b, n > 1 ? `${n} calls` : ""]);
   // a project with one entry point (one Terraform stack, one page...) has a 1-2 box architecture:
@@ -6878,7 +6932,8 @@ function drawOverview() {
   }
   drawGraph($("#ov-diagram"), nodes, edges, {edgeLabels: false, onClick: n => {
     const hasEntries = D.entries.some(e => handlerGroup(e) === n.id);
-    if (hasEntries) openGroup(n.id); else showGroup(n.id);
+    const g = GROUP[n.id], mk = g && (D.modules.find(m => m.name === g.module) || {}).kind;
+    if (hasEntries) openGroup(n.id); else if (mk === "terraform" && g.members.length > 1) openParts(n.id); else showGroup(n.id);
   }});
 }
 
@@ -7021,6 +7076,20 @@ function mermaid(nodes, edges) {
 // ---------- environments ----------
 const ENV_ORDER = ["default", "local", "dev", "review", "int", "test", "qa", "sit", "uat", "stage", "preprod", "perf", "sandbox", "prod"];
 const envRank = e => { const i = ENV_ORDER.indexOf(e); return i < 0 ? 50 : i; };
+// where each environment name was found, so an empty table never leaves the reader guessing
+function envSources(E, PIPE) {
+  const src = {};
+  const add = (env, where) => { (src[env] = src[env] || new Set()).add(where); };
+  E.families.forEach(F => F.files.forEach(f => (F.envs.includes(f.env) ? [f.env] : F.envs).forEach(env => add(env, f.path + (F.envs.includes(f.env) ? "" : " (" + f.env + ")")))));
+  E.ci.forEach(c => add(c.env, ".gitlab-ci.yml job " + c.job));
+  PIPE.forEach(p => Object.keys(p.envs).forEach(env => add(env, p.files[0] + " (stage or job names)")));
+  const envs = E.order.filter(e => src[e]);
+  if (!envs.length) return "";
+  const ext = PIPE.flatMap(p => p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()));
+  return `<h3>Where the environment names come from</h3>
+    <p class="muted small" style="margin:0 0 6px">${E.ci.length ? "" : "This repository's pipeline does not deploy with GitLab <span class=\"mono\">environment:</span> blocks" + (ext.length ? `; its deploy jobs come from ${esc(ext.join(", "))}, outside this repository` : "") + ". "}Values that differ per environment and are not in these files come from CI/CD variables set in GitLab (for Terraform, <span class="mono">TF_VAR_&lt;name&gt;</span>).</p>
+    <table><thead><tr><th>Environment</th><th>Found in</th></tr></thead><tbody>${envs.map(e => `<tr><td><b>${esc(e)}</b></td><td class="mono small">${[...src[e]].slice(0, 4).map(esc).join("<br>")}${src[e].size > 4 ? ` <span class="muted">+${src[e].size - 4} more</span>` : ""}</td></tr>`).join("")}</tbody></table>`;
+}
 function renderEnvs() {
   const el = $("#t-envs");
   const E = D.env, envs = E.order;
@@ -7056,7 +7125,7 @@ function renderEnvs() {
   el.innerHTML = `
     <div class="chips">${envs.map(e => `<span class="chip"><b>${esc(e)}</b></span>`).join("")}</div>
     <div class="note small">Italic grey values are inherited from the default file (application.yml, .env …); normal values are set in that environment's own file. Secrets are hidden.</div>
-    <h2>Where each environment runs</h2><div class="card">${E.ci.length || !pipeEnv ? ci : ""}${pipeEnv}${useful}</div>
+    <h2>Where each environment runs</h2><div class="card">${E.ci.length || (!pipeEnv && !envSources(E, PIPE)) ? ci : ""}${pipeEnv}${useful}${envSources(E, PIPE)}</div>
     <h2>Key values by environment</h2><p class="muted small" style="margin:0 0 6px">URLs, hosts, context paths, ports and topics found in the configuration.</p>
     <div class="card" style="padding:0;overflow:auto">${factRows.length ? `<table><thead><tr><th>Module</th><th>Key</th>${envs.map(e => `<th>${esc(e)}</th>`).join("")}</tr></thead><tbody>
       ${factRows.map(r => `<tr><td class="small">${esc(r.module)}</td><td class="mono small">${esc(r.key)}<span class="tag">${esc(r.tag)}</span></td>${envs.map(e => cell(r.vals[e])).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">No URLs or hosts found.</div>`}</div>
@@ -7183,6 +7252,7 @@ function renderPrompt() {
 renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderPipeline(); renderDeps(); renderPrompt();
 const h = location.hash.slice(1);
 if (h.startsWith("flows:g:")) openGroup(decodeURIComponent(h.slice(8)));
+else if (h.startsWith("flows:p:")) openParts(decodeURIComponent(h.slice(8)));
 else if (h.startsWith("flows:")) openFlow(+h.slice(6));
 else show(TABS.some(t => t[0] === h) ? h : "overview");
 
