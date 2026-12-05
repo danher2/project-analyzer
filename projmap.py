@@ -35,7 +35,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.7.4"
+VERSION = "1.7.5"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -4678,12 +4678,15 @@ class TerraformAnalyzer:
     def run(self):
         for d in sorted(tf_dirs(self.root)):
             self.parse_stack(d)
+        self.n_own = len(self.stacks)
+        for st in list(self.stacks.values()):
+            self.attach_downloaded(st, st["dir"], "")
         called = set()
         for st in self.stacks.values():
             for mc in st["modules"].values():
                 if mc["local"] in self.stacks:
                     called.add(mc["local"])
-                    self.stacks[mc["local"]].setdefault("callers", []).append(f"{st['rel']} (module.{mc['name']})")
+                    self.stacks[mc["local"]].setdefault("callers", []).append(f"{st['name']} (module.{mc['name']})")
         for st in self.stacks.values():
             st["root"] = st["rel"] not in called or bool(st["backend"])
         for st in self.stacks.values():
@@ -4693,8 +4696,58 @@ class TerraformAnalyzer:
         for st in self.stacks.values():
             self.entries(st)
         self.env_families()
-        terraform_check(self.proot, self.module, sorted(self.stacks))
+        terraform_check(self.proot, self.module, sorted(r for r, x in self.stacks.items() if not x.get("downloaded")))
         return self
+
+    def attach_downloaded(self, st, workdir, prefix, depth=0):
+        """External modules whose code `terraform init` already downloaded (.terraform/modules) are read
+        like the repo's own modules, so each module call opens what it creates. Nothing is downloaded here."""
+        if depth > 3:
+            return
+        mj = os.path.join(workdir, ".terraform", "modules", "modules.json")
+        if not hasattr(self, "_modjson"):
+            self._modjson, self._downloaded = {}, {}
+        if mj not in self._modjson:
+            try:
+                self._modjson[mj] = {m.get("Key"): m for m in json.load(open(mj, encoding="utf-8")).get("Modules", [])}
+            except (OSError, ValueError):
+                self._modjson[mj] = {}
+        mods = self._modjson[mj]
+        if not mods:
+            return
+        for name, mc in st["modules"].items():
+            if mc["local"] or not mc["source"]:
+                continue
+            entry = mods.get(prefix + name)
+            if not entry or not entry.get("Dir"):
+                continue
+            d = os.path.normpath(os.path.join(workdir, entry["Dir"]))
+            if not os.path.isdir(d):
+                continue
+            key = (mc["source"], entry.get("Version") or mc["version"])
+            if key not in self._downloaded:
+                if not any(f.endswith(".tf") for f in os.listdir(d)):
+                    continue
+                self.parse_stack(d)
+                sub = self.stacks[rel(self.proot, d)]
+                sub["downloaded"] = mc["source"]
+                sub["name"] = tf_source_name(mc["source"]) + (f" {key[1]}" if key[1] else "") + " (downloaded)"
+                self._downloaded[key] = sub["rel"]
+                self.attach_local_inside(sub, mc["source"], depth)
+                self.attach_downloaded(sub, workdir, prefix + name + ".", depth + 1)
+            mc["local"] = self._downloaded[key]
+
+    def attach_local_inside(self, st, source, depth):
+        """Sub-folders a downloaded module calls with a relative path (source = "./modules/logs")."""
+        for mc in st["modules"].values():
+            if mc["local"] and mc["local"] not in self.stacks and depth < 4:
+                d = os.path.join(self.proot, mc["local"])
+                if os.path.isdir(d) and any(f.endswith(".tf") for f in os.listdir(d)):
+                    self.parse_stack(d)
+                    sub = self.stacks[mc["local"]]
+                    sub["downloaded"] = source
+                    sub["name"] = tf_source_name(source) + " › " + os.path.basename(d) + " (downloaded)"
+                    self.attach_local_inside(sub, source, depth + 1)
 
     def parse_stack(self, d):
         r = rel(self.proot, d)
@@ -4805,9 +4858,10 @@ class TerraformAnalyzer:
     def role_group(self, st, kind, default=None):
         """Overview box for a resource. Repos with one or two stacks group what a stack creates by role
         (compute, storage, security...); bigger repos keep one box per stack folder."""
-        if len(self.stacks) <= 2:
+        n = getattr(self, "n_own", len(self.stacks))
+        if n <= 2:
             role = tf_role(kind)
-            return role if len(self.stacks) == 1 else f"{st['name']} · {role}"
+            return role if n == 1 else f"{st['name']} · {role}"
         return default or st["name"]
 
     def stack_node(self, st):
@@ -4841,7 +4895,9 @@ class TerraformAnalyzer:
             info_rows.append(["Variable files", ", ".join(rel(self.proot, x) for x in st["tfvars"])])
         info_rows.append(["Files", ", ".join(st["files"])])
         extra.insert(0, {"title": "Stack", "cols": ["", ""], "rows": info_rows})
-        self.m.node(sid, st["name"], kind, first, 1, group=st["name"], module=self.module, symbol=st["name"],
+        # a downloaded external module sits with what it creates (a Lambda module under Compute)
+        grp = self.role_group(st, tf_module_kind(tf_source_name(st["downloaded"])), st["name"]) if st.get("downloaded") else st["name"]
+        self.m.node(sid, st["name"], kind, first, 1, group=grp, module=self.module, symbol=st["name"],
                     hint="root stack" if st["root"] else "module code",
                     detail=("Root stack: you run terraform plan/apply here." if st["root"] else
                             "Reusable module: called by other stacks, not applied on its own.")
@@ -4873,7 +4929,8 @@ class TerraformAnalyzer:
             mkind = tf_module_kind(mc["local"] or tf_source_name(mc["source"]) if mc["source"] else name)
             self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=self.role_group(st, mkind), module=self.module,
                         snippet=mc["snippet"], symbol=f"module.{name}", detail=det,
-                        hint="module " + (mc["local"] or mc["source"].split("/")[-2] if "/" in mc["source"] else mc["source"]),
+                        hint="module " + (tf_source_name(mc["source"]) if mc["source"] and not mc["source"].startswith(".") else
+                                          (mc["local"] or mc["source"])),
                         extra=[{"title": "Inputs passed to the module", "cols": ["Input", "Value"],
                                 "rows": [[k, mask_value(k, re.sub(r"\s+", " ", v)[:120])] for k, v in mc["inputs"].items()]}])
             items["module." + name] = (nid, mc)
@@ -4919,7 +4976,9 @@ class TerraformAnalyzer:
         if st["backend"]:
             info["State"] = f"{st['backend']['type']}: " + st["backend"]["config"].get("key", "") if st["backend"]["config"] else st["backend"]["type"]
         if st.get("callers"):
-            info["Used by"] = ", ".join(st["callers"])
+            info["Used by"] = ", ".join(st["callers"][:6]) + (f" and {len(st['callers']) - 6} more" if len(st["callers"]) > 6 else "")
+        if st.get("downloaded"):
+            info["Source"] = st["downloaded"] + " (code read from .terraform/modules, downloaded by terraform init)"
         if st["outputs"]:
             info["Outputs"] = ", ".join(st["outputs"])
         first = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else "")
@@ -6299,6 +6358,7 @@ def analyze(root):
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
         "seq": model.sequence(),
+        "tf_roles": sorted(TF_ROLES.values()),
         "exact": {"report": EXACT["report"], "edges": sorted(a + "\t" + b for a, b in model.exact_edges)},
         "overview": model.overview(),
         "pipelines": pipelines, "docker": docker,
@@ -6701,6 +6761,8 @@ function drawTree(host, nodes, edges, roots, onClick) {
 }
 let SHOW_HELPERS = false, FLOW_VIEW = "diagram";
 const SQ = (a, b) => (D.seq || {})[a + "\t" + b];
+// Terraform boxes that group what a stack creates by role (Compute, Storage...): click opens their parts
+const isRoleGroup = g => !!g && g.members.length > 1 && (D.tf_roles || []).some(r => g.label === r || g.label.endsWith(" · " + r));
 const EXACT_EDGES = new Set(((D.exact || {}).edges) || []);
 const EXACT_MODS = new Set((((D.exact || {}).report) || []).filter(r => r.exact).map(r => r.module));
 const CODE_KINDS = new Set(["controller", "service", "repository", "component", "client", "page", "handler", "function", "hook"]);
@@ -6912,8 +6974,8 @@ function drawOverview() {
   if (tooMany) keep = new Set([...keep].slice(0, 150));
   const nodes = D.overview.nodes.filter(g => keep.has(g.id)).map(g => {
     const n = entriesOfGroup(g.id).filter(i => handlerGroup(D.entries[i]) === g.id).length;
-    const tfParts = !n && g.members.length > 1 && (D.modules.find(m => m.name === g.module) || {}).kind === "terraform";
-    return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : tfParts ? `${g.members.length} parts · click to open` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
+    const tfParts = isRoleGroup(g);
+    return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (tfParts ? `${g.members.length} parts · click to open` : n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
   });
   const edges = D.overview.edges.filter(([a, b]) => keep.has(a) && keep.has(b)).map(([a, b, n]) => [a, b, n > 1 ? `${n} calls` : ""]);
   // a project with one entry point (one Terraform stack, one page...) has a 1-2 box architecture:
@@ -6926,14 +6988,14 @@ function drawOverview() {
       const fn = e.flow.nodes.filter(id => !hidden.has(id) && D.nodes[id]).map(id => { const n = D.nodes[id]; return {id, label: n.label, kind: n.kind, sub: n.hint || (n.file ? base(n.file) + (n.line ? ":" + n.line : "") : (KIND[n.kind] || KIND.component).t), title: n.detail || n.label}; });
       const fe = e.flow.edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b));
       $("#ov-n").textContent = `This project has a single entry point (${entryLabel(e)}), so this shows its ${fn.length} parts. Click a box to see where it is coded; the Flows tab has the call order.`;
-      drawGraph($("#ov-diagram"), fn, fe, {edgeLabels: false, onClick: n => showNode(n.id)});
+      drawGraph($("#ov-diagram"), fn, fe, {edgeLabels: false, split: false, onClick: n => showNode(n.id)});
       return;
     }
   }
-  drawGraph($("#ov-diagram"), nodes, edges, {edgeLabels: false, onClick: n => {
+  drawGraph($("#ov-diagram"), nodes, edges, {edgeLabels: false, split: false, onClick: n => {
     const hasEntries = D.entries.some(e => handlerGroup(e) === n.id);
     const g = GROUP[n.id], mk = g && (D.modules.find(m => m.name === g.module) || {}).kind;
-    if (hasEntries) openGroup(n.id); else if (mk === "terraform" && g.members.length > 1) openParts(n.id); else showGroup(n.id);
+    if (isRoleGroup(g)) openParts(n.id); else if (hasEntries) openGroup(n.id); else showGroup(n.id);
   }});
 }
 
@@ -7080,7 +7142,10 @@ const envRank = e => { const i = ENV_ORDER.indexOf(e); return i < 0 ? 50 : i; };
 function envSources(E, PIPE) {
   const src = {};
   const add = (env, where) => { (src[env] = src[env] || new Set()).add(where); };
-  E.families.forEach(F => F.files.forEach(f => (F.envs.includes(f.env) ? [f.env] : F.envs).forEach(env => add(env, f.path + (F.envs.includes(f.env) ? "" : " (" + f.env + ")")))));
+  const maps = {};   // env -> file -> number of places (maps keyed by environment, tfvars...)
+  const addMap = (env, file, what) => { const m = maps[env] = maps[env] || {}; const k = file.replace(/:\d+$/, ""); m[k] = m[k] || {n: 0, what}; m[k].n++; };
+  E.families.forEach(F => F.files.forEach(f => F.envs.includes(f.env) ? add(f.env, f.path) : F.envs.forEach(env => addMap(env, f.path, f.env))));
+  Object.entries(maps).forEach(([env, files]) => Object.entries(files).forEach(([file, x]) => add(env, x.n > 1 ? `${file} (${x.n} ${x.what}s)` : `${file} (${x.what})`)));
   E.ci.forEach(c => add(c.env, ".gitlab-ci.yml job " + c.job));
   PIPE.forEach(p => Object.keys(p.envs).forEach(env => add(env, p.files[0] + " (stage or job names)")));
   const envs = E.order.filter(e => src[e]);
