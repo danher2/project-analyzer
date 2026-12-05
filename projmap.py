@@ -35,7 +35,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.7.1"
+VERSION = "1.7.3"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -1860,7 +1860,7 @@ def terraform_check(root, module, stacks):
     detail = (f"read the full HCL configuration of {len(stacks)} folders: every reference and depends_on, "
               "which is all Terraform itself uses to order its work")
     tf = shutil.which("terraform") if EXACT["enabled"] else None
-    checked, bad = [], []
+    checked, bad, stale = [], [], []
     if tf:
         for st in stacks:
             d = os.path.join(root, st) if st != "." else root
@@ -1872,15 +1872,24 @@ def terraform_check(root, module, stacks):
                 res = json.loads(r.stdout or "{}")
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 continue
+            msgs = [x.get("summary", "") for x in res.get("diagnostics", []) if x.get("severity") == "error"]
+            # these mean `terraform init` on this machine is incomplete or old, not that the code is wrong
+            if msgs and all(re.search(r"(?i)missing required provider|module not installed|reinitiali[sz]ation required|"
+                                      r"inconsistent dependency lock|provider .* not available|init", m) for m in msgs):
+                stale.append(st)
+                continue
             checked.append(st)
             if not res.get("valid", True):
-                msgs = [x.get("summary", "") for x in res.get("diagnostics", []) if x.get("severity") == "error"]
-                bad.append(f"{st}: " + "; ".join(msgs[:2]))
+                bad.append(f"{st}: " + "; ".join(sorted(set(msgs))[:2]))
         if checked:
             detail += f"; terraform validate confirmed {len(checked) - len(bad)} of {len(checked)} initialised stacks"
             if bad:
                 detail += " (problems: " + " | ".join(bad[:3]) + ")"
-        else:
+        if stale:
+            detail += ("; terraform validate could not check " + ", ".join(stale[:3]) +
+                       " because its terraform init on this machine is incomplete or old (providers not downloaded)."
+                       " This does not change the map; run terraform init there if you want the check")
+        if not checked and not stale:
             detail += "; terraform validate was not run because no stack has been initialised here (terraform init)"
     exact_note(module, "Terraform", True, detail)
 
@@ -4620,6 +4629,20 @@ def tf_dirs(root):
     return dirs
 
 
+TF_PROVIDER_SUFFIX = {"aws", "azurerm", "azure", "google", "gcp", "kubernetes", "helm", "oci", "alicloud", "vsphere", "null", "random"}
+
+
+def tf_source_name(src):
+    """Readable name of a module source: registry host/namespace/NAME/provider, git URL or path."""
+    base = re.sub(r"^(git::|hg::|s3::|gcs::)", "", src.split("?")[0])
+    base = re.sub(r"^\w+://", "", base).split("//")[0]
+    base = re.sub(r"\.git$", "", base)
+    parts = [x for x in re.split(r"[/:]", base) if x]
+    if len(parts) >= 3 and parts[-1].lower() in TF_PROVIDER_SUFFIX:
+        return parts[-2]
+    return parts[-1] if parts else src
+
+
 class TerraformAnalyzer:
     def __init__(self, root, project_root, module, model):
         self.root = root
@@ -4657,7 +4680,9 @@ class TerraformAnalyzer:
 
     def parse_stack(self, d):
         r = rel(self.proot, d)
-        st = {"dir": d, "rel": r, "files": [], "variables": {}, "locals": {}, "resources": {}, "data": {},
+        # the stack at the top of the repo is shown by the folder's name, not "."
+        name = os.path.basename(os.path.abspath(d)) if r in (".", "") else r
+        st = {"dir": d, "rel": r, "name": name, "files": [], "variables": {}, "locals": {}, "resources": {}, "data": {},
               "modules": {}, "outputs": {}, "providers": [], "backend": None, "tfvars": []}
         for f in sorted(os.listdir(d)):
             p = os.path.join(d, f)
@@ -4790,7 +4815,7 @@ class TerraformAnalyzer:
             info_rows.append(["Variable files", ", ".join(rel(self.proot, x) for x in st["tfvars"])])
         info_rows.append(["Files", ", ".join(st["files"])])
         extra.insert(0, {"title": "Stack", "cols": ["", ""], "rows": info_rows})
-        self.m.node(sid, rel_, kind, first, 1, group=rel_, module=self.module, symbol=rel_,
+        self.m.node(sid, st["name"], kind, first, 1, group=st["name"], module=self.module, symbol=st["name"],
                     hint="root stack" if st["root"] else "module code",
                     detail=("Root stack: you run terraform plan/apply here." if st["root"] else
                             "Reusable module: called by other stacks, not applied on its own.")
@@ -4810,7 +4835,7 @@ class TerraformAnalyzer:
             if uses:
                 det += " Uses " + ", ".join(sorted(uses)[:8]) + "."
             self.m.node(nid, addr, "tfdata" if addr.startswith("data.") else tf_kind(r["type"]), r["file"], r["line"],
-                        group=rel_, module=self.module, snippet=r["snippet"], symbol=addr, detail=det,
+                        group=st["name"], module=self.module, snippet=r["snippet"], symbol=addr, detail=det,
                         hint=tf_friendly(r["type"]),
                         extra=[{"title": "Settings", "cols": ["Attribute", "Value"],
                                 "rows": [[a, mask_value(a, re.sub(r"\s+", " ", e)[:120])] for a, e, _ in r["attrs"][:40]]}])
@@ -4818,7 +4843,7 @@ class TerraformAnalyzer:
         for name, mc in st["modules"].items():
             nid = self.nid(st, "module." + name)
             det = f"Calls module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "") + "."
-            self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=rel_, module=self.module,
+            self.m.node(nid, f"module.{name}", "module", mc["file"], mc["line"], group=st["name"], module=self.module,
                         snippet=mc["snippet"], symbol=f"module.{name}", detail=det,
                         hint="module " + (mc["local"] or mc["source"].split("/")[-2] if "/" in mc["source"] else mc["source"]),
                         extra=[{"title": "Inputs passed to the module", "cols": ["Input", "Value"],
@@ -4843,9 +4868,11 @@ class TerraformAnalyzer:
                 self.m.edge(src_id, f"{self.module}:tf:stack:{mc['local']}", "module code")
             elif mc["source"]:
                 ext = f"{self.module}:tf:ext:{mc['source']}"
-                self.m.node(ext, mc["source"].split("//")[0][-48:], "module", group="external modules", module=self.module,
+                users = [f"module.{n}" for n, x in st["modules"].items() if x["source"] == mc["source"]]
+                self.m.node(ext, tf_source_name(mc["source"]), "module", group="external modules", module=self.module,
+                            hint=mc["source"][:60],
                             detail=f"External module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "")
-                                   + ". Its code is not in this repository.")
+                                   + f". Used by {', '.join(users)}. Its code is not in this repository.")
                 self.m.edge(src_id, ext, mc["version"] or "module code")
         tops = [a for a in items if a not in targets] or list(items)
         tops.sort(key=lambda a: (not a.startswith("module."), tf_kind(items[a][1].get("type", "")) not in ("edge",), a))
@@ -4867,21 +4894,21 @@ class TerraformAnalyzer:
             info["Outputs"] = ", ".join(st["outputs"])
         first = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else "")
         self.m.entry(type="STACK" if st["root"] else "MODULE", method="ROOT" if st["root"] else "MODULE",
-                     path=st["rel"], handler=sid, file=first, line=1, module=self.module, info=info, symbol=st["rel"])
+                     path=st["name"], handler=sid, file=first, line=1, module=self.module, info=info, symbol=st["name"])
         for addr, r in st["resources"].items():
             if r["type"] == "aws_apigatewayv2_route":
                 rk = next((hcl_unquote(e) for a, e, _ in r["attrs"] if a == "route_key"), "")
                 mm = re.match(r"(\w+)\s+(\S+)", rk)
                 self.m.entry(type="API GATEWAY", method=(mm.group(1) if mm else "ANY"), path=(mm.group(2) if mm else rk),
                              handler=self.nid(st, addr), file=r["file"], line=r["line"], module=self.module,
-                             info={"Stack": st["rel"], "Resource": addr}, symbol=addr)
+                             info={"Stack": st["name"], "Resource": addr}, symbol=addr)
             if r["type"] in ("aws_lb_listener_rule", "aws_alb_listener_rule"):
                 for a, e, _ in r["attrs"]:
                     if a.endswith("path_pattern.values"):
                         for v in re.findall(r'"([^"]+)"', e):
                             self.m.entry(type="LB RULE", method="ANY", path=v, handler=self.nid(st, addr),
                                          file=r["file"], line=r["line"], module=self.module,
-                                         info={"Stack": st["rel"], "Resource": addr}, symbol=addr)
+                                         info={"Stack": st["name"], "Resource": addr}, symbol=addr)
 
     # ---------------- environments ----------------
     def env_families(self):
@@ -5032,7 +5059,7 @@ class TerraformAnalyzer:
                         given.setdefault(it["name"], []).append(rel(self.proot, p))
             for k, v in st["variables"].items():
                 if v["default"] is None:
-                    out.append({"stack": st["rel"], "name": k, "type": v["type"], "description": v["description"],
+                    out.append({"stack": st["name"], "name": k, "type": v["type"], "description": v["description"],
                                 "sensitive": v["sensitive"], "set_in": given.get(k, []),
                                 "declared": f"{v['file']}:{v['line']}"})
         return out
@@ -5681,7 +5708,8 @@ def commands_for(kind, d, proot, analyzer=None):
                 continue
             chdir = rel(d, st["dir"])
             cd = f"terraform -chdir={chdir}" if chdir != "." else "terraform"
-            src = f"{st['files'][0]}:1" if st["files"] else st["rel"]
+            mainf = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else "")
+            src = f"{mainf}:1" if mainf else st["name"]
             backends = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".hcl", ".tfbackend"))]
             varfiles = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".tfvars", ".tfvars.json"))
                         and os.path.basename(p) != "terraform.tfvars" and not p.endswith(".auto.tfvars")]
@@ -5767,8 +5795,11 @@ def readme_summary(d):
         out = []
         for p in paras:
             p = p.strip()
-            if not p or p.startswith(("#", "![", "[![", "```", "<", "|", "---", "===")) or re.match(r"^[=-]+$", p):
+            if not p or p.startswith(("#", "![", "[![", "```", "<", "|", "---", "===", ">")) or re.match(r"^[=-]+$", p):
                 continue
+            lines = [l.strip() for l in p.splitlines() if l.strip()]
+            if lines and all(re.match(r"^([-*+]|\d+[.)])\s", l) for l in lines):
+                continue   # a list (often the table of contents), not a description
             p = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", p)
             p = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", p)
             p = re.sub(r"[*_`]{1,3}", "", p)
@@ -5776,11 +5807,17 @@ def readme_summary(d):
             if re.search(r"(?i)^(be sure to|make sure to|see also|for more info|check out|this project was (bootstrapped|generated)|"
                          r"getting started|table of contents|todo)\b|go/\w+.*go/\w+", p):
                 continue
+            p = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", p).strip()
             if len(p) > 25:
                 out.append(p)
             if sum(len(x) for x in out) > 350:
                 break
-        return " ".join(out)[:600]
+        text = " ".join(out)
+        if len(text) > 600:
+            cut = text[:600]
+            end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+            text = cut[:end + 1] if end > 200 else cut.rsplit(" ", 1)[0] + "…"
+        return text
     return ""
 
 
@@ -6588,6 +6625,11 @@ function drawGraph(host, nodes, edges, opts) {
     const z = parseFloat(ev.target.dataset.z); if (isNaN(z)) return;
     scale = z === 0 ? Math.max(0.2, fitScale()) : Math.max(0.2, Math.min(2.5, scale * z)); apply();
   };
+  // tall diagrams: start with the first box in view instead of empty space above it
+  requestAnimationFrame(() => {
+    const r0 = nodes.findIndex((n, i) => i < n0 && !inn[i].length);
+    if (r0 >= 0 && height * scale > host.clientHeight) host.scrollTop = Math.max(0, (Y[r0] + H / 2) * scale - host.clientHeight / 2);
+  });
   if (host.classList.contains("gfull")) { scale = Math.max(0.3, fitScale()); apply(); }
   else if (width > host.clientWidth - 20 && host.clientWidth > 200) { scale = Math.max(0.8, (host.clientWidth - 20) / width); apply(); }
   // focus: clicking a box keeps only its path (what leads to it and what it reaches)
@@ -6820,6 +6862,20 @@ function drawOverview() {
     return {id: g.id, label: g.label, kind: g.kind, sub: (MULTI && g.module ? g.module + " · " : "") + (n ? `${n} entry point${n > 1 ? "s" : ""} · ${base(g.file)}` : (g.file ? base(g.file) : (KIND[g.kind] || KIND.component).t)), title: g.file || g.label};
   });
   const edges = D.overview.edges.filter(([a, b]) => keep.has(a) && keep.has(b)).map(([a, b, n]) => [a, b, n > 1 ? `${n} calls` : ""]);
+  // a project with one entry point (one Terraform stack, one page...) has a 1-2 box architecture:
+  // show the parts of that entry point instead, which is what the reader is after
+  if (!q && !mod && keep.size <= 3 && D.entries.length) {
+    const big = D.entries.map((e, i) => [i, e.flow.nodes.length]).sort((a, b) => b[1] - a[1])[0];
+    const e = D.entries[big[0]];
+    if (big[1] > keep.size + 2 && D.entries.every(x => handlerGroup(x) === handlerGroup(e))) {
+      const hidden = new Set(e.flow.helpers || []);
+      const fn = e.flow.nodes.filter(id => !hidden.has(id) && D.nodes[id]).map(id => { const n = D.nodes[id]; return {id, label: n.label, kind: n.kind, sub: n.hint || (n.file ? base(n.file) + (n.line ? ":" + n.line : "") : (KIND[n.kind] || KIND.component).t), title: n.detail || n.label}; });
+      const fe = e.flow.edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b));
+      $("#ov-n").textContent = `This project has a single entry point (${entryLabel(e)}), so this shows its ${fn.length} parts. Click a box to see where it is coded; the Flows tab has the call order.`;
+      drawGraph($("#ov-diagram"), fn, fe, {edgeLabels: false, onClick: n => showNode(n.id)});
+      return;
+    }
+  }
   drawGraph($("#ov-diagram"), nodes, edges, {edgeLabels: false, onClick: n => {
     const hasEntries = D.entries.some(e => handlerGroup(e) === n.id);
     if (hasEntries) openGroup(n.id); else showGroup(n.id);
