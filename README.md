@@ -44,7 +44,7 @@ report are the ones in the code, not guesses:
 | Go | the Go type checker (`go/types`, part of Go) | which function every call reaches, including calls through interfaces (all implementations are listed); goroutines, `errgroup`, `defer`, conditions and loops |
 | Spring Boot | the Java compiler (`javac`, part of every JDK) | which method every call reaches (interfaces resolved to their implementations, repositories, Feign clients); endpoint paths built from constants (`@GetMapping(Paths.ITEMS)`); `CompletableFuture`, executors, `@Async`, conditions and loops |
 | React | the TypeScript parser, found in the project's `node_modules`, a global npm install, VS Code or a JetBrains IDE (it reads `.js` and `.jsx` too). If none has it: `npm install -g typescript` once | every `<Route>` and route object with the page it renders, however it is written (`element`, `component`, `render`, children, wrappers, `lazy`/`Loadable`); imports through aliases; calls with `Promise.all`, effects and event handlers |
-| Terraform | projmap's full HCL reader, plus `terraform validate` when Terraform is installed and the stack was initialised | every reference and `depends_on`, which is all Terraform uses to order its work. If `terraform init` was run, the external modules' code it downloaded (`.terraform/modules`) is read too, so each module call opens what it creates |
+| Terraform | projmap's own HCL reader (not HashiCorp's parser, which cannot be used offline), checked by an independent count of every `resource`/`data`/`module` block, plus `terraform validate` when Terraform is installed and the stack was initialised | every reference and `depends_on`, which is all Terraform uses to order its work. If `terraform init` was run, the external modules' code it downloaded (`.terraform/modules`) is read too, shown apart from the repo's own blocks. Provider versions come from the repo and `.terraform.lock.hcl` |
 
 **It only reads.** Nothing is built into the project, started, deployed or downloaded:
 
@@ -71,6 +71,28 @@ Run with `--no-exact` to read text patterns only.
   (every candidate is shown as "1 of N")
 - code generated at build time
 - reflection
+
+
+### Terraform details
+
+- **Step Functions are shown as run-time flows.** When a state machine definition is loaded with
+  `templatefile(...)` or `file(...)` (Amazon States Language JSON), projmap draws it as its own
+  entry point: states in order, choices (if/else), parallel branches, maps (for each item), retries
+  and error paths. Each task links to the Lambda, table or queue it uses. This is the order things
+  happen when it runs, separate from Terraform's build order.
+- **Optional blocks are marked, not drawn as always created.** `count`/`for_each` blocks get a
+  dotted border and say why, for example "only if var.create_alias". Inside a downloaded module,
+  simple switches are checked against every call, for example "created by 0 of 8 calls in this repo",
+  which also greys the box out.
+- **Variable files:** `.tfvars` files in sub-folders are found too, and every input says whether
+  Terraform loads its value automatically (`terraform.tfvars`, `*.auto.tfvars`) or only with
+  `-var-file`, with the order in which values win.
+- **Self-check:** the Overview line says whether every `resource`, `data` and `module` block in the
+  repo was read, for example "all 45 blocks accounted for", or lists the ones that were not.
+- **What it is not:** the report describes the configuration. What is really deployed and the
+  effective IAM permissions need `terraform plan` or the state, which projmap never reads.
+- **Secrets:** values assigned to secret-looking names (password, token, api_key, secret...) are
+  hidden in every code preview, in all ecosystems.
 
 ## What the report shows
 

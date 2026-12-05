@@ -35,7 +35,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.7.5"
+VERSION = "1.8"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -1852,13 +1852,16 @@ def ts_exact(root, module):
     return data
 
 
-def terraform_check(root, module, stacks):
+def terraform_check(root, module, stacks, check=""):
     """Terraform's dependency order comes only from references in the configuration (and
     depends_on); projmap reads the whole HCL configuration, so it sees every one of them. If Terraform
     is installed and a stack was already initialised (terraform init), `terraform validate` confirms
     the configuration is consistent. validate never reads state or contacts the cloud."""
-    detail = (f"read the full HCL configuration of {len(stacks)} folders: every reference and depends_on, "
-              "which is all Terraform itself uses to order its work")
+    detail = (f"projmap's own HCL reader (not HashiCorp's parser) read {len(stacks)} folder(s): every reference and "
+              "depends_on, which is all Terraform itself uses to order its work"
+              + (f"; self-check: {check}" if check else "")
+              + ". This is the configuration, not what is deployed: optional blocks are marked, and real state or effective "
+              "IAM permissions need terraform plan/state")
     tf = shutil.which("terraform") if EXACT["enabled"] else None
     checked, bad, stale = [], [], []
     if tf:
@@ -1897,6 +1900,7 @@ def terraform_check(root, module, stacks):
 class Model:
     def __init__(self):
         self.bodies = {}
+        self.extra_seq = {}     # order already known exactly (e.g. a state machine definition)
         self.exact_calls = {}   # caller node -> [{to, line, col, eline, ecol, par, cond, loop, defer}] from a compiler
         self.exact_edges = set()
         self.nodes = {}
@@ -1905,6 +1909,10 @@ class Model:
 
     def node(self, nid, label, kind, file=None, line=None, group=None, detail=None, module=None,
              snippet=None, symbol=None, extra=None, hint=None):
+        if snippet:
+            full = getattr(snippet, "full", "")
+            snippet = Snip(redact_snippet(snippet))   # code previews go into the report: no secrets
+            snippet.full = full
         n = self.nodes.get(nid)
         if not n:
             n = self.nodes[nid] = {"id": nid, "label": label, "kind": kind, "file": file,
@@ -2071,6 +2079,7 @@ class Model:
                 prev_group = group
                 seq[a + "\t" + b] = {"step": step, "line": line, "par": group, "cond": c, "loop": lp,
                                       "defer": dfr, "exact": is_exact}
+        seq.update(self.extra_seq)
         return seq
 
     def edge(self, a, b, label=""):
@@ -2100,6 +2109,8 @@ class Model:
                     cur = queue.pop(0)
                     if cur != start and ":tf:stack:" in cur:
                         continue  # a module's internals are its own flow (drill down by clicking it)
+                    if ":sfn:" in start and ":sfn:" not in cur:
+                        continue  # a state machine flow stops at the Lambda/table it uses
                     for nxt, lbl in out_edges.get(cur, []):
                         edges.append([cur, nxt, lbl])
                         if nxt not in seen and seen[cur] < max_depth:
@@ -2109,7 +2120,8 @@ class Model:
                 edges = [x for x in edges if x[0] in seen and x[1] in seen]
             e["flow"] = {"nodes": nodes, "edges": edges, "helpers": self.helpers(start, nodes, edges)}
 
-    IMPORTANT = {"db", "http", "queue", "repository", "client", "page", "entity"}
+    IMPORTANT = {"db", "http", "queue", "repository", "client", "page", "entity",
+                 "sfn", "sfntask", "sfnchoice", "sfnpar", "sfnstep", "sfnend"}
 
     def helpers(self, start, nodes, edges):
         """Small helper functions in a flow: same class/package as their caller and they lead to
@@ -2490,6 +2502,23 @@ def snippet_of(src, start, end, max_lines=18, max_chars=1400):
     full = text.splitlines()
     out.full = "\n".join(l[ind:] if l[:ind].strip() == "" else l for l in full)
     return out
+
+
+SECRET_KEY = r"[\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|private[_-]?key|credential|client[_-]?secret|access[_-]?key)[\w.-]*"
+
+
+def redact_snippet(text):
+    """Hide literal values assigned to secret-looking names in code previews. References to variables,
+    environment or vaults stay visible because they are not secrets themselves."""
+    def hide(m):
+        val = m.group(3)
+        inner = val.strip("\"'`")
+        if re.match(r"(var\.|local\.|data\.|module\.|\$\{|\$\(|process\.env|os\.Getenv|System\.getenv|env\(|vault|aws_|null|true|false|none|\{)", inner, re.I) \
+                or len(inner) < 4:
+            return m.group(0)
+        q = val[0] if val[:1] in "\"'`" else ""
+        return f"{m.group(1)}{m.group(2)}{q}••••••{q}"
+    return re.sub(r"(?i)(\b%s\s*)([:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s,;)}]{4,})" % SECRET_KEY, hide, text)
 
 
 class Snip(str):
@@ -4637,6 +4666,9 @@ TF_ROLES = {
 }
 
 
+TF_DL_GROUP = "Inside downloaded modules (from terraform init)"
+
+
 def tf_role(kind):
     return TF_ROLES.get(kind, TF_ROLES["infra"])
 
@@ -4695,8 +4727,12 @@ class TerraformAnalyzer:
             self.graph(st)
         for st in self.stacks.values():
             self.entries(st)
+        for st in self.stacks.values():
+            if not st.get("downloaded"):
+                self.step_functions(st)
         self.env_families()
-        terraform_check(self.proot, self.module, sorted(r for r, x in self.stacks.items() if not x.get("downloaded")))
+        terraform_check(self.proot, self.module, sorted(r for r, x in self.stacks.items() if not x.get("downloaded")),
+                        self.self_check())
         return self
 
     def attach_downloaded(self, st, workdir, prefix, depth=0):
@@ -4728,7 +4764,9 @@ class TerraformAnalyzer:
             if key not in self._downloaded:
                 if not any(f.endswith(".tf") for f in os.listdir(d)):
                     continue
+                self._reading_downloaded = True
                 self.parse_stack(d)
+                self._reading_downloaded = False
                 sub = self.stacks[rel(self.proot, d)]
                 sub["downloaded"] = mc["source"]
                 sub["name"] = tf_source_name(mc["source"]) + (f" {key[1]}" if key[1] else "") + " (downloaded)"
@@ -4736,6 +4774,7 @@ class TerraformAnalyzer:
                 self.attach_local_inside(sub, mc["source"], depth)
                 self.attach_downloaded(sub, workdir, prefix + name + ".", depth + 1)
             mc["local"] = self._downloaded[key]
+            self.stacks[mc["local"]].setdefault("calls", []).append(mc)
 
     def attach_local_inside(self, st, source, depth):
         """Sub-folders a downloaded module calls with a relative path (source = "./modules/logs")."""
@@ -4743,7 +4782,9 @@ class TerraformAnalyzer:
             if mc["local"] and mc["local"] not in self.stacks and depth < 4:
                 d = os.path.join(self.proot, mc["local"])
                 if os.path.isdir(d) and any(f.endswith(".tf") for f in os.listdir(d)):
+                    self._reading_downloaded = True
                     self.parse_stack(d)
+                    self._reading_downloaded = False
                     sub = self.stacks[mc["local"]]
                     sub["downloaded"] = source
                     sub["name"] = tf_source_name(source) + " › " + os.path.basename(d) + " (downloaded)"
@@ -4763,6 +4804,19 @@ class TerraformAnalyzer:
                 self.parse_file(st, p)
             elif f.endswith((".tfvars", ".tfvars.json")) or (f.endswith((".hcl", ".tfbackend")) and "backend" in f.lower()):
                 st["tfvars"].append(p)
+        # variable files kept in sub-folders (vars/prod.tfvars, env/dev/terraform.tfvars...) that are not stacks
+        start_depth = d.rstrip(os.sep).count(os.sep)
+        for sd, dirs, files in os.walk(d):
+            if sd == d:
+                dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("modules", "node_modules")]
+                continue
+            if sd.count(os.sep) - start_depth > 3 or any(f.endswith(".tf") for f in files):
+                dirs[:] = []
+                continue
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            for f in sorted(files):
+                if f.endswith((".tfvars", ".tfvars.json")) or (f.endswith((".hcl", ".tfbackend")) and "backend" in f.lower()):
+                    st["tfvars"].append(os.path.join(sd, f))
         self.stacks[r] = st
 
     def parse_file(self, st, path):
@@ -4812,6 +4866,8 @@ class TerraformAnalyzer:
                                         "region": attrs.get("region", ""), "file": fr, "line": b["line"]})
             elif t == "terraform":
                 for it in b["body"]:
+                    if getattr(self, "_reading_downloaded", False) and it["t"] == "attr":
+                        continue   # a downloaded module's own limits are not this repo's versions
                     if it["t"] == "attr" and it["name"] == "required_version":
                         self.tf_version = hcl_unquote(it["expr"])
                     if it["t"] == "block" and it["type"] == "backend":
@@ -4819,7 +4875,7 @@ class TerraformAnalyzer:
                                          "config": {a: hcl_unquote(e) for a, e, _ in hcl_attrs(it["body"])},
                                          "file": fr, "line": it["line"]}
                         self.backends.add(st["backend"]["type"])
-                    if it["t"] == "block" and it["type"] == "required_providers":
+                    if it["t"] == "block" and it["type"] == "required_providers" and not getattr(self, "_reading_downloaded", False):
                         for p in it["body"]:
                             if p["t"] != "attr":
                                 continue
@@ -4858,6 +4914,8 @@ class TerraformAnalyzer:
     def role_group(self, st, kind, default=None):
         """Overview box for a resource. Repos with one or two stacks group what a stack creates by role
         (compute, storage, security...); bigger repos keep one box per stack folder."""
+        if st.get("downloaded"):
+            return TF_DL_GROUP   # module internals stay apart from what this repo itself declares
         n = getattr(self, "n_own", len(self.stacks))
         if n <= 2:
             role = tf_role(kind)
@@ -4896,7 +4954,7 @@ class TerraformAnalyzer:
         info_rows.append(["Files", ", ".join(st["files"])])
         extra.insert(0, {"title": "Stack", "cols": ["", ""], "rows": info_rows})
         # a downloaded external module sits with what it creates (a Lambda module under Compute)
-        grp = self.role_group(st, tf_module_kind(tf_source_name(st["downloaded"])), st["name"]) if st.get("downloaded") else st["name"]
+        grp = TF_DL_GROUP if st.get("downloaded") else st["name"]
         self.m.node(sid, st["name"], kind, first, 1, group=grp, module=self.module, symbol=st["name"],
                     hint="root stack" if st["root"] else "module code",
                     detail=("Root stack: you run terraform plan/apply here." if st["root"] else
@@ -4923,6 +4981,9 @@ class TerraformAnalyzer:
                         extra=[{"title": "Settings", "cols": ["Attribute", "Value"],
                                 "rows": [[a, mask_value(a, re.sub(r"\s+", " ", e)[:120])] for a, e, _ in r["attrs"][:40]]}])
             items[addr] = (nid, r)
+            opt = self.optional_note(st, r["attrs"])
+            if opt:
+                self.m.nodes[nid]["optional"] = opt
         for name, mc in st["modules"].items():
             nid = self.nid(st, "module." + name)
             det = f"Calls module {mc['source']}" + (f" version {mc['version']}" if mc["version"] else "") + "."
@@ -4934,6 +4995,9 @@ class TerraformAnalyzer:
                         extra=[{"title": "Inputs passed to the module", "cols": ["Input", "Value"],
                                 "rows": [[k, mask_value(k, re.sub(r"\s+", " ", v)[:120])] for k, v in mc["inputs"].items()]}])
             items["module." + name] = (nid, mc)
+            opt = self.optional_note(st, [(k, v, 0) for k, v in mc["inputs"].items()])
+            if opt:
+                self.m.nodes[nid]["optional"] = opt
         targets = set()
         for addr, (nid, r) in items.items():
             for a, e, _ in r["attrs"]:
@@ -5145,7 +5209,11 @@ class TerraformAnalyzer:
                 s_, m_ = hcl_prepare(text)
                 for it in hcl_parse(s_, m_, 0, len(m_), Lines(text)):
                     if it["t"] == "attr":
-                        given.setdefault(it["name"], []).append(rel(self.proot, p))
+                        # Terraform loads terraform.tfvars and *.auto.tfvars of the stack folder by itself;
+                        # every other file only counts when passed with -var-file
+                        auto = os.path.dirname(p) == st["dir"] and (os.path.basename(p) in ("terraform.tfvars", "terraform.tfvars.json")
+                                                                      or ".auto.tfvars" in os.path.basename(p))
+                        given.setdefault(it["name"], []).append(rel(self.proot, p) + (" (loaded automatically)" if auto else " (only with -var-file)"))
             for k, v in st["variables"].items():
                 if v["default"] is None:
                     out.append({"stack": st["name"], "name": k, "type": v["type"], "description": v["description"],
@@ -5153,20 +5221,223 @@ class TerraformAnalyzer:
                                 "declared": f"{v['file']}:{v['line']}"})
         return out
 
+    def optional_note(self, st, attrs):
+        """count / for_each make a block optional or repeated: say so instead of drawing it as always created.
+        In a downloaded module, simple switches (count = var.x ? 1 : 0) are checked against each call."""
+        a = {k: v for k, v, _ in attrs}
+        if "for_each" in a:
+            return "one copy per item in " + re.sub(r"\s+", " ", a["for_each"])[:60]
+        if "count" not in a:
+            return ""
+        c = re.sub(r"\s+", " ", a["count"]).strip()
+        m = re.fullmatch(r"(!?)\s*\(?\s*var\.(\w+)\s*\)?\s*\?\s*(\d+)\s*:\s*(\d+)", c)
+        if not m:
+            cond = re.match(r"(.+?)\s*\?\s*\d+\s*:\s*0\s*$", c)
+            return ("only if " + cond.group(1))[:80] if cond else f"count = {c[:60]}"
+        neg, var, yes, no = m.group(1) == "!", m.group(2), int(m.group(3)), int(m.group(4))
+        note = f"only if {'!' if neg else ''}var.{var}"
+        calls = st.get("calls") or []
+        if st.get("downloaded") and calls:
+            default = (st["variables"].get(var) or {}).get("default")
+            made = 0
+            known = 0
+            for mc in calls:
+                v = mc["inputs"].get(var, default)
+                v = (v or "").strip().lower() if isinstance(v, str) else v
+                if v in ("true", "false"):
+                    known += 1
+                    on = (v == "true") != neg
+                    made += 1 if (yes if on else no) > 0 else 0
+            if known == len(calls):
+                note += f" · created by {made} of {len(calls)} calls in this repo"
+            elif known:
+                note += f" · created by {made} of {known} calls with a fixed value ({len(calls) - known} decided at run time)"
+        return note
+
+    # ---------------- Step Functions: the runtime flow ----------------
+    def _template_calls(self, expr):
+        """templatefile("path", { k = expr, ... }) and file("path") inside an expression."""
+        out = []
+        for m in re.finditer(r'\b(templatefile|file)\(\s*"([^"]+)"', expr):
+            path, vars_ = m.group(2), {}
+            if m.group(1) == "templatefile":
+                b = expr.find("{", m.end())
+                if b >= 0:
+                    depth, j = 0, b
+                    while j < len(expr):
+                        depth += {"{": 1, "}": -1}.get(expr[j], 0)
+                        if depth == 0:
+                            break
+                        j += 1
+                    for km in re.finditer(r'(?m)^\s*"?([\w-]+)"?\s*[=:]\s*(.+?)\s*,?\s*$', expr[b + 1:j].replace(",", "\n")):
+                        vars_[km.group(1)] = km.group(2)
+            out.append((path, vars_))
+        return out
+
+    def _load_asl(self, st, path):
+        p = re.sub(r"^\$\{path\.(module|root|cwd)\}/?", "", path)
+        full = os.path.normpath(os.path.join(st["dir"], p))
+        if not os.path.isfile(full):
+            return None, full
+        txt = read(full) or ""
+        txt = re.sub(r"(?m)^\s*%\{[^}]*\}\s*$", "", txt)            # template directives
+        txt = re.sub(r"%\{[^}]*\}", "", txt)
+        txt = re.sub(r'(?<!")\$\{[^}]+\}(?!")', "0", txt)             # unquoted placeholders
+        try:
+            data = json.loads(txt)
+        except ValueError:
+            return None, full
+        return (data if isinstance(data, dict) and "States" in data and "StartAt" in data else None), full
+
+    def step_functions(self, st):
+        """A state machine definition (Amazon States Language) is the order things happen at run time:
+        draw it as its own flow, each task linked to the Lambda/table/queue it uses."""
+        owners = [("module." + n, mc["inputs"].items()) for n, mc in st["modules"].items()] + \
+                 [(a, [(k, e) for k, e, _ in r["attrs"]]) for a, r in st["resources"].items()]
+        for owner, attrs in owners:
+            for k, e in attrs:
+                for path, vars_ in self._template_calls(e):
+                    asl, full = self._load_asl(st, path)
+                    if asl:
+                        self._draw_asl(st, owner, asl, full, vars_)
+
+    def _target_of(self, st, val, vars_):
+        """${name} in a task -> templatefile variable -> the Terraform block it references."""
+        for name in re.findall(r"\$\{(\w+)\}", str(val)):
+            expr = vars_.get(name)
+            if not expr:
+                continue
+            found, _ = self.refs(st, expr)
+            for ref, sub in found:
+                return self.nid(st, ref), name
+        return None, None
+
+    def _draw_asl(self, st, owner, asl, full, vars_):
+        frel = rel(self.proot, full)
+        root = f"{self.module}:sfn:{frel}"
+        owner_label = owner.replace("module.", "")
+        group = "Step Function flows (run time)"
+        self.m.node(root, f"Step Function {owner_label}", "sfn", frel, 1, group=group, module=self.module,
+                    detail=f"State machine defined in {frel}, deployed by {owner}. This is the order things happen when it runs.",
+                    hint=f"{len(asl['States'])} states · {frel}")
+        self.m.edge(self.nid(st, owner), root, "definition")
+        seq = self.m.extra_seq
+        text = read(full) or ""
+        def line_of(name):
+            m = re.search(r'"%s"\s*:\s*\{' % re.escape(name), text)
+            return text.count("\n", 0, m.start()) + 1 if m else 1
+        def draw(states, start, prefix, entry_from, label="", par=None, loop=False):
+            ids = {}
+            for name, sdef in states.items():
+                sid = f"{root}:{prefix}{name}"
+                ids[name] = sid
+                t = sdef.get("Type", "Task")
+                kind = {"Task": "sfntask", "Choice": "sfnchoice", "Parallel": "sfnpar", "Map": "sfnpar",
+                        "Succeed": "sfnend", "Fail": "sfnend"}.get(t, "sfnstep")
+                res = str(sdef.get("Resource", ""))
+                what = re.sub(r"^arn:aws:states:::", "", res).split(".")[0] if res.startswith("arn:aws:states:::") else ("Lambda" if "${" in res else res[:40])
+                hint = t + (f" · {what}" if what and t == "Task" else "")
+                if sdef.get("Retry"):
+                    hint += " · retries"
+                self.m.node(sid, name, kind, frel, line_of(name), group=group, module=self.module, hint=hint,
+                            detail=sdef.get("Comment", "") or f"{t} state", snippet=json.dumps(sdef, indent=2)[:1500])
+            def link(a, b, lbl="", cond=False, p=None, lp=False, step=1):
+                if b:
+                    self.m.edge(a, b, lbl)
+                    seq[a + "\t" + b] = {"step": step, "line": None, "par": p, "cond": cond, "loop": lp, "defer": False, "exact": True}
+            link(entry_from, ids.get(start), label, par is not None, par, loop)
+            for name, sdef in states.items():
+                sid = ids[name]
+                t = sdef.get("Type", "Task")
+                if sdef.get("Next"):
+                    link(sid, ids.get(sdef["Next"]), "", step=2)
+                for i, ch in enumerate(sdef.get("Choices") or []):
+                    cond = ch.get("Variable", "") + " " + next((k for k in ch if k not in ("Next", "Variable")), "")
+                    link(sid, ids.get(ch.get("Next")), cond.strip()[:30] or "if", True, step=1 + i)
+                if sdef.get("Default"):
+                    link(sid, ids.get(sdef["Default"]), "otherwise", True, step=len(sdef.get("Choices") or []) + 1)
+                for c in sdef.get("Catch") or []:
+                    link(sid, ids.get(c.get("Next")), "on error", True, step=3)
+                if t == "Parallel":
+                    for bi, br in enumerate(sdef.get("Branches") or []):
+                        draw(br.get("States", {}), br.get("StartAt"), f"{prefix}{name}/b{bi}/", sid, "branch", par=f"par:{sid}")
+                if t == "Map":
+                    it = sdef.get("ItemProcessor") or sdef.get("Iterator") or {}
+                    draw(it.get("States", {}), it.get("StartAt"), f"{prefix}{name}/each/", sid, "for each item", loop=True)
+                if t == "Task":
+                    params = sdef.get("Parameters") or sdef.get("Arguments") or {}
+                    cands = [sdef.get("Resource", "")] + [v for k, v in params.items() if re.match(
+                        r"(FunctionName|TableName|QueueUrl|Bucket|TopicArn|StateMachineArn|ClusterArn)", k)]
+                    for v in cands:
+                        tid, var = self._target_of(st, v, vars_)
+                        if tid and tid in self.m.nodes:
+                            self.m.edge(sid, tid, "uses " + var)
+                            seq[sid + "\t" + tid] = {"step": 1, "line": None, "par": None, "cond": False, "loop": False, "defer": False, "exact": True}
+            return ids
+        draw(asl["States"], asl["StartAt"], "", root)
+        self.m.entry(type="STEP FUNCTION", method="FLOW", path=f"{owner_label}", handler=root, file=frel, line=1,
+                     module=self.module, symbol=owner,
+                     info={"Definition": frel, "Deployed by": owner, "States": str(len(asl["States"])), "Starts at": asl["StartAt"],
+                           "What this shows": "the order steps run at run time (from the state machine definition), not Terraform's build order"})
+
+    def self_check(self):
+        """Count resource/data/module blocks a second, independent way (a plain line scan) and compare
+        with what the HCL reader found, so the report says whether anything was missed."""
+        missing, total = [], 0
+        for st in self.stacks.values():
+            if st.get("downloaded"):
+                continue
+            for f in st["files"]:
+                path = os.path.join(self.proot, f)
+                text = re.sub(r"(?s)/\*.*?\*/", "", read(path) or "")
+                text = re.sub(r"(?m)^\s*(#|//).*$", "", text)
+                for m in re.finditer(r'(?m)^\s*(resource|data|module)\s+"([^"]+)"(?:\s+"([^"]+)")?', text):
+                    kind, a, b = m.groups()
+                    addr = f"module.{a}" if kind == "module" else (f"data.{a}.{b}" if kind == "data" else f"{a}.{b}")
+                    total += 1
+                    found = addr in st["resources"] or addr in st["data"] or (kind == "module" and a in st["modules"])
+                    if not found:
+                        missing.append(f"{addr} ({f})")
+        if not total:
+            return ""
+        if not missing:
+            return f"all {total} resource, data and module blocks accounted for"
+        return f"{len(missing)} of {total} blocks not read: " + ", ".join(missing[:5])
+
+    def lock_versions(self):
+        """Provider versions terraform init actually selected (.terraform.lock.hcl of the repo's stacks)."""
+        out = {}
+        for st in self.stacks.values():
+            if st.get("downloaded"):
+                continue
+            txt = read(os.path.join(st["dir"], ".terraform.lock.hcl")) if os.path.isfile(os.path.join(st["dir"], ".terraform.lock.hcl")) else ""
+            for m in re.finditer(r'provider\s+"([^"]+)"\s*\{([^}]*)\}', txt):
+                v = re.search(r'\bversion\s*=\s*"([^"]+)"', m.group(2))
+                if v:
+                    out[m.group(1).split("/")[-1]] = v.group(1)
+        return out
+
     def stack_facts(self):
         stack, facts = [], {}
         if self.tf_version:
             stack.append(f"Terraform {self.tf_version}")
+        locked = self.lock_versions()
         for name, (src_, ver) in sorted(self.providers.items()):
-            stack.append(f"{name} provider {ver}".strip())
-            self.deps.insert(0, {"name": src_, "version": ver or "(any)", "scope": "provider"})
+            lk = locked.get(src_.lower().split("/")[-1] if "/" in src_ else name) or locked.get(name)
+            shown = f"{lk} (locked; requires {ver})" if lk and ver and lk != ver else (lk or ver)
+            stack.append(f"{name} provider {shown}".strip())
+            self.deps.insert(0, {"name": src_, "version": (lk + (f" (requires {ver})" if ver and ver != lk else "")) if lk else (ver or "(any)"),
+                                 "scope": "provider" + (" · version from .terraform.lock.hcl" if lk else "")})
         for b in sorted(self.backends):
             stack.append(f"{b} state backend")
-        roots = [s["rel"] for s in self.stacks.values() if s["root"]]
-        mods = [s["rel"] for s in self.stacks.values() if not s["root"]]
-        facts["Root stacks (you apply these)"] = ", ".join(roots) or "-"
-        facts["Reusable modules"] = ", ".join(mods) or "-"
-        facts["Resources declared"] = str(sum(len(s["resources"]) for s in self.stacks.values()))
+        own = [s for s in self.stacks.values() if not s.get("downloaded")]
+        dl = [s for s in self.stacks.values() if s.get("downloaded")]
+        facts["Root stacks (you apply these)"] = ", ".join(s["name"] for s in own if s["root"]) or "-"
+        facts["Reusable modules"] = ", ".join(s["name"] for s in own if not s["root"]) or "-"
+        if dl:
+            facts["Downloaded module code read"] = ", ".join(s["name"] for s in dl)
+        facts["Resources declared"] = str(sum(len(s["resources"]) for s in own)) + \
+            (f" in this repo (+{sum(len(s['resources']) for s in dl)} inside downloaded modules)" if dl else "")
         ext = sorted({d["name"] for d in self.deps if d["scope"].startswith("module")})
         if ext:
             facts["External modules"] = ", ".join(ext)
@@ -5799,8 +6070,8 @@ def commands_for(kind, d, proot, analyzer=None):
             cd = f"terraform -chdir={chdir}" if chdir != "." else "terraform"
             mainf = next((f for f in st["files"] if f.endswith("main.tf")), st["files"][0] if st["files"] else "")
             src = f"{mainf}:1" if mainf else st["name"]
-            backends = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".hcl", ".tfbackend"))]
-            varfiles = [os.path.basename(p) for p in st["tfvars"] if p.endswith((".tfvars", ".tfvars.json"))
+            backends = [rel(st["dir"], p) for p in st["tfvars"] if p.endswith((".hcl", ".tfbackend"))]
+            varfiles = [rel(st["dir"], p) for p in st["tfvars"] if p.endswith((".tfvars", ".tfvars.json"))
                         and os.path.basename(p) != "terraform.tfvars" and not p.endswith(".auto.tfvars")]
             if backends:
                 for b in backends:
@@ -6358,7 +6629,7 @@ def analyze(root):
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
         "seq": model.sequence(),
-        "tf_roles": sorted(TF_ROLES.values()),
+        "tf_roles": sorted(TF_ROLES.values()) + [TF_DL_GROUP],
         "exact": {"report": EXACT["report"], "edges": sorted(a + "\t" + b for a, b in model.exact_edges)},
         "overview": model.overview(),
         "pipelines": pipelines, "docker": docker,
@@ -6512,7 +6783,9 @@ const KIND = {
   queue:{c:"#db2777",t:"Queue / topic"}, client:{c:"#0d9488",t:"Client / adapter"}, page:{c:"#4f46e5",t:"Page"},
   component:{c:"#64748b",t:"Component / class"}, function:{c:"#475569",t:"Function"}, entity:{c:"#a16207",t:"Entity"},
   config:{c:"#6b7280",t:"Configuration"}, class:{c:"#64748b",t:"Class"},
-  stack:{c:"#7c3aed",t:"Terraform root stack"}, module:{c:"#9333ea",t:"Terraform module"}, network:{c:"#0284c7",t:"Network"},
+  stack:{c:"#7c3aed",t:"Terraform root stack"}, sfn:{c:"#db2777",t:"Step Function (run-time flow)"},
+  sfntask:{c:"#0f766e",t:"Step: task"}, sfnchoice:{c:"#ca8a04",t:"Step: choice (if/else)"}, sfnpar:{c:"#7c3aed",t:"Step: parallel / map"},
+  sfnstep:{c:"#64748b",t:"Step: wait / pass"}, sfnend:{c:"#16a34a",t:"Step: end (succeed / fail)"}, module:{c:"#9333ea",t:"Terraform module"}, network:{c:"#0284c7",t:"Network"},
   edge:{c:"#2563eb",t:"Traffic entry (LB, DNS, API GW, CDN)"}, compute:{c:"#059669",t:"Compute (containers, VMs, functions)"},
   storage:{c:"#ca8a04",t:"Storage"}, security:{c:"#dc2626",t:"Security / IAM / secrets"}, monitoring:{c:"#64748b",t:"Monitoring / logs"},
   helper:{c:"#94a3b8",t:"Helper (random, null…)"}, tfdata:{c:"#a3a3a3",t:"Data source (read-only lookup)"}, infra:{c:"#475569",t:"Other resource"}
@@ -6686,7 +6959,7 @@ function drawGraph(host, nodes, edges, opts) {
     const c = kc(n.kind);
     svg += `<g class="node${n.id === opts.selected ? " sel" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
       <title>${esc((n.title || n.label) + (n._copy ? " (same box, repeated next to this caller)" : ""))}</title>
-      <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"${n._copy ? ' stroke-dasharray="5 3"' : ""}/>
+      <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"${n._copy ? ' stroke-dasharray="5 3"' : n.optional ? ' stroke-dasharray="1.5 3"' : ""}${n.optional && / 0 of /.test(n.optional) ? ' opacity="0.45"' : ""}/>
       <rect width="6" height="${H}" rx="3" fill="${c}"/>
       <text x="16" y="21" style="font:${F1}" fill="var(--ink)">${esc(trunc(n.label, 40))}</text>
       <text x="16" y="38" style="font:${F2}" fill="var(--muted)">${esc(trunc(n.sub || "", 46))}</text></g>`;
@@ -6805,13 +7078,13 @@ function drawSeq(host, nodes, edges, roots, helperIds, onClick) {
       const inner = c => {
         const sub = !path.has(c.b) && depth < 12 && !(helpers.has(c.b) && !SHOW_HELPERS) ? steps(c.b, depth + 1, new Set([...path, c.b])) : "";
         const cnt = (kids[c.b] || []).length;
-        return `<div class="sq-item">${box(c.b, c.m, c.l)}${sub ? `<details><summary>${cnt} call${cnt === 1 ? "" : "s"} inside ${esc(byId.get(c.b).label)}</summary>${sub}</details>` : ""}</div>`;
+        return `<div class="sq-item">${box(c.b, c.m, c.l)}${sub ? `<details${/^sfn/.test(byId.get(c.b).kind) ? " open" : ""}><summary>${cnt} call${cnt === 1 ? "" : "s"} inside ${esc(byId.get(c.b).label)}</summary>${sub}</details>` : ""}</div>`;
       };
       return `<li class="sq-step${par ? " par" : ""}"><span class="sq-n${par ? " par" : ""}" title="${g.k === "u" ? "Order not found in the code" : "Step " + num}">${num}</span>
         ${par ? `<div class="sq-par"><div class="sq-par-h">‖ These ${g.items.length} run at the same time</div><div class="sq-lanes">${g.items.map(inner).join("")}</div></div>` : g.items.map(inner).join("")}</li>`;
     }).join("") + `</ol>`;
   };
-  if (/:tf:/.test(roots[0] || "")) {
+  if (/:tf:/.test(roots[0] || "") && !(D.entries.find(e => e.handler === roots[0]) || {}).type?.startsWith("STEP")) {
     host.innerHTML = `<div class="sq-wrap"><div class="note">Terraform has no call order to show: <b>plan/apply</b> creates everything at the same time, except where one block uses another (a reference or <span class="mono">depends_on</span>). Those "must exist first" links are the arrows in the Diagram view.</div></div>`;
     return;
   }
@@ -6930,7 +7203,7 @@ window.openParts = openParts;
 function renderOverview() {
   const el = $("#t-overview");
   const mods = D.modules.map(m => {
-    const CN = {REST: "endpoints", ROUTE: "routes", STACK: "root stacks", MODULE: "modules", "API GATEWAY": "API gateway routes", "LB RULE": "load balancer rules", KAFKA: "Kafka listeners", SCHEDULED: "scheduled jobs"};
+    const CN = {REST: "endpoints", ROUTE: "routes", "STEP FUNCTION": "step function flows", STACK: "root stacks", MODULE: "modules", "API GATEWAY": "API gateway routes", "LB RULE": "load balancer rules", KAFKA: "Kafka listeners", SCHEDULED: "scheduled jobs"};
     const counts = Object.entries(m.counts || {}).map(([k, v]) => `<span class="chip">${v} ${esc(CN[k] || k.toLowerCase())}</span>`).join("");
     const facts = Object.entries(m.facts || {}).filter(([k, v]) => v).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
     return `<div class="card"><div class="small muted">${esc(m.kind_label)} · ${esc(m.rel === "." ? "project root" : m.rel)}</div>
@@ -7044,7 +7317,7 @@ function renderFlowList() {
     es.map(e => `<div class="it${FLOW_STATE.entry === e.i ? " on" : ""}" onclick="openFlow(${e.i})"><span class="m ${esc(e.method)}">${esc(e.method)}</span><span class="p mono">${esc(e.path)}</span></div>`).join("")).join("") || `<div class="empty">No matches.</div>`;
 }
 function flowNodes(ids) {
-  return ids.map(id => { const n = D.nodes[id]; const where = n.file ? `${base(n.file)}${n.line ? ":" + n.line : ""}` : ""; return {id, label: n.label, kind: n.kind, sub: [where, n.hint].filter(Boolean).join(" · ") || (KIND[n.kind] || KIND.component).t, title: (loc(n) || n.label) + (n.hint ? "\n" + n.hint : "")}; });
+  return ids.map(id => { const n = D.nodes[id]; const where = n.file ? `${base(n.file)}${n.line ? ":" + n.line : ""}` : ""; return {id, label: n.label, kind: n.kind, optional: n.optional || "", sub: [where, n.optional ? "⚑ " + n.optional : n.hint].filter(Boolean).join(" · ") || (KIND[n.kind] || KIND.component).t, title: (loc(n) || n.label) + (n.hint ? "\n" + n.hint : "") + (n.optional ? "\nOptional: " + n.optional : "")}; });
 }
 let TRAIL = [];
 const ENTRY_OF_HANDLER = {};
@@ -7196,7 +7469,8 @@ function renderEnvs() {
       ${factRows.map(r => `<tr><td class="small">${esc(r.module)}</td><td class="mono small">${esc(r.key)}<span class="tag">${esc(r.tag)}</span></td>${envs.map(e => cell(r.vals[e])).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">No URLs or hosts found.</div>`}</div>
     <h2>Environment variables the project needs</h2><div class="card">
       ${(E.tf_required || []).length ? `<h3 style="margin-top:0">Terraform inputs with no default</h3><p class="muted small" style="margin:0 0 6px">These must be given a value. When no .tfvars file sets one, it usually comes from a CI variable named TF_VAR_&lt;name&gt; or a -var flag.</p>
-        <table><thead><tr><th>Stack</th><th>Variable</th><th>Set in</th><th>Declared</th><th>Description</th></tr></thead><tbody>${E.tf_required.map(r => `<tr><td class="mono small">${esc(r.stack)}</td><td class="mono"><b>${esc(r.name)}</b>${r.sensitive ? '<span class="tag">sensitive</span>' : ""}</td><td class="v${r.set_in.length ? "" : " inh"}">${r.set_in.length ? esc(r.set_in.join(", ")) : "not in any .tfvars: expect TF_VAR_" + esc(r.name)}</td><td class="mono small">${esc(r.declared)}</td><td class="small">${esc(r.description)}</td></tr>`).join("")}</tbody></table>` : ""}
+        <p class="muted small" style="margin:0 0 6px">Where a value wins, from lowest to highest: the variable's default, <span class="mono">TF_VAR_&lt;name&gt;</span> environment variables (how GitLab CI usually passes them), <span class="mono">terraform.tfvars</span>, <span class="mono">*.auto.tfvars</span>, then <span class="mono">-var-file</span> / <span class="mono">-var</span> on the command line. Files in sub-folders only count when passed with <span class="mono">-var-file</span>.</p>
+        <table><thead><tr><th>Stack</th><th>Variable</th><th>Set in</th><th>Declared</th><th>Description</th></tr></thead><tbody>${E.tf_required.map(r => `<tr><td class="mono small" style="white-space:nowrap">${esc(r.stack)}</td><td class="mono"><b>${esc(r.name)}</b>${r.sensitive ? '<span class="tag">sensitive</span>' : ""}</td><td class="v${r.set_in.length ? "" : " inh"}">${r.set_in.length ? esc(r.set_in.join(", ")) : "not in any .tfvars: expect TF_VAR_" + esc(r.name)}</td><td class="mono small">${esc(r.declared)}</td><td class="small">${esc(r.description)}</td></tr>`).join("")}</tbody></table>` : ""}
       <h3${(E.tf_required || []).length ? "" : ' style="margin-top:0"'}>From \${...} placeholders in config</h3>${ph}<h3>Read directly in code</h3>${readsT}
       ${Object.keys(E.ci_vars).length ? `<h3>Global CI variables (.gitlab-ci.yml)</h3><div class="kv">${Object.entries(E.ci_vars).map(([k, v]) => `<div class="mono">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("")}</div>` : ""}</div>
     <h2>All configuration</h2>
