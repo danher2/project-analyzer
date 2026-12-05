@@ -33,6 +33,20 @@ unless you pass `-o`.
 A folder that holds several projects (for example a backend, a frontend and an `infra/` folder)
 is scanned in one run, and all of them appear in the same report.
 
+## Before you change code: find what it affects
+
+The search box at the top right of the report (press `/`) finds any file, class or function.
+
+- **A function or class** opens its panel: where it is coded, what it calls, what calls it, and
+  **every endpoint, route, listener or job whose flow reaches it**. Those are the flows to check
+  before you change it.
+- **A file** lists everything in it and every flow that passes through any part of it.
+- Opening a flow from there highlights what you searched for **in yellow**.
+
+Only calls the compiler confirmed count, the same rule as the diagrams. When nothing reaches it,
+the panel says so: the code may be unused, or called in a way the compiler cannot see (reflection,
+generated code).
+
 ## Exact mode: the compiler reads the code
 
 When the ecosystem's own tools are installed, projmap asks them to read the code instead of
@@ -41,12 +55,30 @@ report are the ones in the code, not guesses:
 
 | Ecosystem | Tool used | What becomes exact |
 |---|---|---|
-| Go | the Go type checker (`go/types`, part of Go) | which function every call reaches, including calls through interfaces (all implementations are listed); goroutines, `errgroup`, `defer`, conditions and loops |
+| Go | the Go type checker (`go/types`, part of Go) | which function every call reaches. Calls through an interface point only to implementations the code actually puts into that interface somewhere (the Rapid Type Analysis idea from Go's own call-graph tools), so unused implementations drop out; goroutines, `errgroup`, `defer`, conditions and loops |
 | Spring Boot | the Java compiler (`javac`, part of every JDK) | which method every call reaches (interfaces resolved to their implementations, repositories, Feign clients); endpoint paths built from constants (`@GetMapping(Paths.ITEMS)`); `CompletableFuture`, executors, `@Async`, conditions and loops |
+| Spring Boot beans | Spring's own build-time processor (`SpringApplicationAotProcessor`, the step Spring Boot uses for native images), run once per profile found in `application-<profile>.yml/properties`. Spring Boot 3 or later | which beans Spring really creates in each profile, after every `@Conditional` and `@Profile`. No bean is created and nothing is started, so it needs no database, no credentials and no network. Interface calls drop implementations Spring never creates; the Environments tab lists the beans that change per profile and the ones never created |
 | React | the TypeScript parser, found in the project's `node_modules`, a global npm install, VS Code or a JetBrains IDE (it reads `.js` and `.jsx` too). If none has it: `npm install -g typescript` once | every `<Route>` and route object with the page it renders, however it is written (`element`, `component`, `render`, children, wrappers, `lazy`/`Loadable`); imports through aliases; calls with `Promise.all`, effects and event handlers |
-| Terraform | projmap's own HCL reader (not HashiCorp's parser, which cannot be used offline), checked by an independent count of every `resource`/`data`/`module` block, plus `terraform validate` when Terraform is installed and the stack was initialised | every reference and `depends_on`, which is all Terraform uses to order its work. If `terraform init` was run, the external modules' code it downloaded (`.terraform/modules`) is read too, shown apart from the repo's own blocks. Provider versions come from the repo and `.terraform.lock.hcl` |
+| Terraform | HashiCorp's HCL parser (`github.com/hashicorp/hcl/v2`, the parser inside Terraform), plus Terraform itself: `terraform init -backend=false` and `terraform validate` in a temporary copy of the repo. Without them, projmap's own reader with a self-check | every block and reference as Terraform reads it (where projmap's reader disagrees, HashiCorp's parser wins); whether the configuration is valid; and the code of external modules, downloaded by that init. `-backend=false` means no state and no cloud account: no AWS credentials are needed |
 
-**It only reads.** Nothing is built into the project, started, deployed or downloaded:
+**What it runs, and what it needs.** None of it needs credentials or starts your application:
+
+- **Terraform:** your repo is copied to a temporary folder and `terraform init -backend=false` runs
+  there, so your folder is never changed. It downloads providers and modules from the registry or the
+  mirror in your Terraform CLI configuration (`.terraformrc`), and private module sources with your
+  usual git access. Providers are kept in a cache folder, so later runs are quick. A stack that already
+  has a working `terraform init` is validated in place.
+- **HashiCorp's HCL parser** is compiled once with your Go and kept in a cache folder
+  (`~/.cache/projmap`, or `%LOCALAPPDATA%\projmap` on Windows). Compiling downloads the `hcl` library
+  through your Go proxy (`GOPROXY`). With no network, build it elsewhere and point `PROJMAP_TFHCL` to it.
+- **Spring beans:** Gradle (`--offline`) or Maven (`-o`) compiles the project and gives the runtime
+  classpath; this writes the usual `build/` or `target/` folder, like an IDE build. Then Spring's
+  build-time processor runs once per profile. Calls to a config server, Vault, Consul, Eureka or AWS
+  Secrets Manager/Parameter Store are switched off for this step. If a profile still needs something
+  from outside (for example a non-optional `spring.config.import`), the report shows Spring's error
+  for that profile.
+
+Everything else only reads:
 
 - Go uses only modules already on the machine (`GOPROXY=off`, `GOTOOLCHAIN=local`).
 - Gradle and Maven run `--offline`/`-o`, only to list the classpath. Gradle may leave its usual
@@ -56,10 +88,20 @@ report are the ones in the code, not guesses:
 
 **The report shows how far to trust each part:**
 
-- **Overview, "How this was analyzed":** one line per project, either "✓ Exact" with the tool
-  used, or "⚠ Patterns only" with the reason (for example, Go not installed).
-- **Each flow has a banner:** "Every call in this flow was confirmed by the compiler", or how many
-  were not. Calls the compiler did not confirm are drawn as dotted orange lines.
+- **Overview, "How this was analyzed":** one line per project:
+  - "✓ Exact": the ecosystem's own compiler or parser read the code (Go, Spring Boot, React).
+  - "◆ Checked (projmap reader, not Terraform)": HashiCorp's parser and Terraform could not be used
+    here. The line says why (for example, Terraform not installed or the registry not reachable).
+  - For Terraform, "✓ Exact (HashiCorp parser + terraform validate)" when both ran, or a line
+    that says which one ran.
+  - "✓ Exact (from Spring itself)": which beans exist per profile came from Spring.
+  - "⚠ Patterns only", with the reason (for example, Go not installed).
+- **Diagrams show only confirmed calls.** Every line between two pieces of code is one the
+  compiler or parser confirmed. A call it could not confirm (for example in Kotlin code, code
+  generated at build time, or a file that does not compile) is not drawn. The flow's banner lists
+  each one and why, and "Show N unconfirmed calls" draws them as dotted orange lines if you want
+  to see them. Boxes for databases, HTTP calls and queues come from the code's own declarations
+  (annotations, URLs, topic names).
 
 Run with `--no-exact` to read text patterns only.
 
@@ -67,8 +109,10 @@ Run with `--no-exact` to read text patterns only.
 
 - the real value of a URL that comes from configuration (the Environments tab shows the
   configured value per environment)
-- which implementation Spring injects when there are several and no `@Primary`/`@Qualifier`
-  (every candidate is shown as "1 of N")
+- which implementation Spring injects when several are created in the same profile and none is
+  `@Primary`/`@Qualifier` (every candidate is shown as "1 of N")
+- anything that only exists at run time: real Terraform state, effective IAM permissions, values
+  injected by the pipeline. Print those in your pipeline logs
 - code generated at build time
 - reflection
 
@@ -78,7 +122,9 @@ Run with `--no-exact` to read text patterns only.
 - **Step Functions are shown as run-time flows.** When a state machine definition is loaded with
   `templatefile(...)` or `file(...)` (Amazon States Language JSON), projmap draws it as its own
   entry point: states in order, choices (if/else), parallel branches, maps (for each item), retries
-  and error paths. Each task links to the Lambda, table or queue it uses. This is the order things
+  and error paths. Each task links to the Lambda, table or queue it uses; when an ARN is built from
+  lookups such as `data.aws_region.current` plus a module or resource, the link goes to the module
+  or resource, not the lookup. This is the order things
   happen when it runs, separate from Terraform's build order.
 - **Optional blocks are marked, not drawn as always created.** `count`/`for_each` blocks get a
   dotted border and say why, for example "only if var.create_alias". Inside a downloaded module,
@@ -87,6 +133,11 @@ Run with `--no-exact` to read text patterns only.
 - **Variable files:** `.tfvars` files in sub-folders are found too, and every input says whether
   Terraform loads its value automatically (`terraform.tfvars`, `*.auto.tfvars`) or only with
   `-var-file`, with the order in which values win.
+- **Environments split by region:** variable files named after a cloud region (`us-east-1.tfvars`,
+  or a `us-west-2/` folder) become their own column, "dev / us-east-1", instead of overwriting each
+  other. The environment's shared file (`dev_env.tfvars`, `dev.tfvars`) is listed separately and
+  layered under each region, and the plan/apply commands pass both files. Names like `dev_env`,
+  `development` or `env-dev` all count as dev.
 - **Self-check:** the Overview line says whether every `resource`, `data` and `module` block in the
   repo was read, for example "all 45 blocks accounted for", or lists the ones that were not.
 - **What it is not:** the report describes the configuration. What is really deployed and the

@@ -26,6 +26,7 @@ Standard library only. Python 3.8+.
 import argparse
 import bisect
 import datetime
+import hashlib
 import json
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.8"
+VERSION = "1.9"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -96,7 +97,14 @@ def read(path, limit=2_000_000):
         return ""
 
 
+PATH_ALIAS = []   # (temporary copy, real folder): files read from a temporary copy are shown with their real path
+
+
 def rel(root, path):
+    for tmp, real in PATH_ALIAS:
+        if path == tmp or path.startswith(tmp + os.sep):
+            path = real + path[len(tmp):]
+            break
     return os.path.relpath(path, root).replace("\\", "/")
 
 
@@ -293,8 +301,9 @@ def join_path(*parts):
 
 # ==========================================================================
 # Exact mode: ask each ecosystem's own compiler/parser instead of reading text patterns.
-# The helper programs below are embedded in this file and only READ the project: nothing is
-# built into the project, started, deployed or downloaded.
+# The helper programs below are embedded in this file. They never start the application or touch a
+# cloud account. Only two steps download anything: terraform init -backend=false (providers and modules,
+# in a temporary copy of the repo) and building HashiCorp's HCL parser once (the hcl library, via GOPROXY).
 # ==========================================================================
 GO_HELPER = r'''// projmap Go helper: reads a Go module with the Go compiler's own parser and type checker
 // (standard library only) and prints exact facts as JSON: every function and, for every call,
@@ -343,6 +352,9 @@ type Call struct {
 	Loop  bool     `json:"loop,omitempty"`
 	Defer bool     `json:"defer,omitempty"`
 	Text  string   `json:"text"`
+	// interface calls: implementations that exist in the module; To keeps only those whose values
+	// are actually put into an interface somewhere (unused ones cannot be reached)
+	AllImpls int `json:"all_impls,omitempty"`
 }
 
 type Out struct {
@@ -528,10 +540,183 @@ func inModule(path string) bool {
 // the interface can reach
 var namedTypes []*types.Named
 
-func implsOf(iface *types.Interface, method string) []string {
+// usedAsIface: module types whose values are put into an interface somewhere in the module
+// (assigned, passed, returned, stored or converted). A call through an interface can only reach
+// those: the same idea as Rapid Type Analysis in golang.org/x/tools/go/callgraph/rta.
+var usedAsIface = map[*types.TypeName]bool{}
+
+func markFlow(info *types.Info, e ast.Expr, target types.Type) {
+	if e == nil || target == nil {
+		return
+	}
+	if _, ok := target.Underlying().(*types.Interface); !ok {
+		return
+	}
+	tv, ok := info.Types[e]
+	if !ok || tv.Type == nil {
+		return
+	}
+	t := tv.Type
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	if n, ok := t.(*types.Named); ok {
+		if _, isIface := n.Underlying().(*types.Interface); !isIface {
+			usedAsIface[n.Obj()] = true
+		}
+	}
+}
+
+func collectFlows(d *pkgData) {
+	info := d.info
+	typeOf := func(e ast.Expr) types.Type {
+		if tv, ok := info.Types[e]; ok {
+			return tv.Type
+		}
+		if id, ok := e.(*ast.Ident); ok {
+			if o := info.ObjectOf(id); o != nil {
+				return o.Type()
+			}
+		}
+		return nil
+	}
+	for _, f := range d.files {
+		var sigs []*types.Signature
+		var visit func(n ast.Node) bool
+		visit = func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncDecl:
+				if o, ok := info.Defs[x.Name].(*types.Func); ok && x.Body != nil {
+					sigs = append(sigs, o.Type().(*types.Signature))
+					ast.Inspect(x.Body, visit)
+					sigs = sigs[:len(sigs)-1]
+				}
+				return false
+			case *ast.FuncLit:
+				if s, ok := typeOf(x).(*types.Signature); ok {
+					sigs = append(sigs, s)
+					ast.Inspect(x.Body, visit)
+					sigs = sigs[:len(sigs)-1]
+				}
+				return false
+			case *ast.AssignStmt:
+				if len(x.Lhs) == len(x.Rhs) {
+					for i := range x.Lhs {
+						markFlow(info, x.Rhs[i], typeOf(x.Lhs[i]))
+					}
+				}
+			case *ast.ValueSpec:
+				for i, v := range x.Values {
+					if i < len(x.Names) {
+						markFlow(info, v, typeOf(x.Names[i]))
+					}
+				}
+			case *ast.ReturnStmt:
+				if len(sigs) > 0 {
+					res := sigs[len(sigs)-1].Results()
+					if res.Len() == len(x.Results) {
+						for i, r := range x.Results {
+							markFlow(info, r, res.At(i).Type())
+						}
+					}
+				}
+			case *ast.SendStmt:
+				if ch, ok := typeOf(x.Chan).(*types.Chan); ok {
+					markFlow(info, x.Value, ch.Elem())
+				}
+			case *ast.CallExpr:
+				ft := typeOf(x.Fun)
+				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+					if len(x.Args) == 1 {
+						markFlow(info, x.Args[0], tv.Type) // explicit conversion I(x)
+					}
+					return true
+				}
+				if s, ok := ft.(*types.Signature); ok {
+					ps := s.Params()
+					for i, a := range x.Args {
+						var pt types.Type
+						if s.Variadic() && i >= ps.Len()-1 {
+							if sl, ok := ps.At(ps.Len() - 1).Type().(*types.Slice); ok {
+								pt = sl.Elem()
+							}
+						} else if i < ps.Len() {
+							pt = ps.At(i).Type()
+						}
+						markFlow(info, a, pt)
+					}
+				} else {
+					// builtins such as append: elements flow into the slice's element type
+					if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "append" && len(x.Args) > 1 {
+						if sl, ok := typeOf(x.Args[0]).(*types.Slice); ok {
+							for _, a := range x.Args[1:] {
+								markFlow(info, a, sl.Elem())
+							}
+						}
+					}
+				}
+			case *ast.CompositeLit:
+				t := typeOf(x)
+				if t == nil {
+					return true
+				}
+				switch u := t.Underlying().(type) {
+				case *types.Struct:
+					for i, el := range x.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							if k, ok := kv.Key.(*ast.Ident); ok {
+								for j := 0; j < u.NumFields(); j++ {
+									if u.Field(j).Name() == k.Name {
+										markFlow(info, kv.Value, u.Field(j).Type())
+									}
+								}
+							}
+						} else if i < u.NumFields() {
+							markFlow(info, el, u.Field(i).Type())
+						}
+					}
+				case *types.Slice, *types.Array, *types.Map:
+					var elem types.Type
+					switch v := u.(type) {
+					case *types.Slice:
+						elem = v.Elem()
+					case *types.Array:
+						elem = v.Elem()
+					case *types.Map:
+						elem = v.Elem()
+					}
+					for _, el := range x.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							el = kv.Value
+						}
+						markFlow(info, el, elem)
+					}
+				}
+			}
+			return true
+		}
+		for _, decl := range f.Decls {
+			ast.Inspect(decl, visit)
+		}
+	}
+}
+
+// implsOf returns (implementations a call can reach, number of implementations before narrowing)
+func implsOf(iface *types.Interface, method string) ([]string, int) {
+	all, used := implsAll(iface, method, false), implsAll(iface, method, true)
+	if len(used) == 0 {
+		return all, len(all)
+	}
+	return used, len(all)
+}
+
+func implsAll(iface *types.Interface, method string, onlyUsed bool) []string {
 	var res []string
 	for _, n := range namedTypes {
 		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			continue
+		}
+		if onlyUsed && !usedAsIface[n.Obj()] {
 			continue
 		}
 		ok := types.Implements(n, iface) || types.Implements(types.NewPointer(n), iface)
@@ -653,6 +838,11 @@ func run() {
 		checkPkg(srcPkgs[p], true)
 	}
 	out.Packages = len(paths)
+	for _, p := range paths {
+		if d := done[p]; d != nil && d.info != nil {
+			collectFlows(d)
+		}
+	}
 	for _, p := range paths {
 		d := done[p]
 		if d == nil || d.pkg == nil {
@@ -859,7 +1049,7 @@ func (w *walker) record(ce *ast.CallExpr, c ctx) {
 		Loop: c.loop, Defer: c.defer_, Text: text}
 	if isIface {
 		call.Kind = "interface"
-		call.To = implsOf(recvIface, fn.Name())
+		call.To, call.AllImpls = implsOf(recvIface, fn.Name())
 		if len(call.To) == 0 {
 			call.To = []string{funcID(fn)}
 		}
@@ -1576,11 +1766,157 @@ for (const file of files) {
 }
 console.log(JSON.stringify(out));
 '''
+TF_HELPER = r'''// projmap Terraform helper: reads .tf files with HashiCorp's own HCL parser (github.com/hashicorp/hcl/v2,
+// the parser Terraform itself uses) and prints every block with the references in it as JSON.
+// It only reads files. Usage: tfhcl <root> <folder> [<folder>...]
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+)
+
+type Block struct {
+	Type   string   `json:"type"`
+	Labels []string `json:"labels"`
+	Line   int      `json:"line"`
+	End    int      `json:"end"`
+	Refs   []string `json:"refs"`
+}
+
+type File struct {
+	Error  string  `json:"error,omitempty"`
+	Blocks []Block `json:"blocks"`
+}
+
+type Out struct {
+	Tool  string           `json:"tool"`
+	Files map[string]*File `json:"files"`
+}
+
+// address a traversal refers to, in the same form projmap uses: var.x, local.x, module.x,
+// data.type.name, type.name. Iterators (each, count, self, path, terraform, for-loop names) are left out.
+func address(t hcl.Traversal) string {
+	root := t.RootName()
+	attr := func(i int) string {
+		if i < len(t) {
+			if a, ok := t[i].(hcl.TraverseAttr); ok {
+				return a.Name
+			}
+		}
+		return ""
+	}
+	switch root {
+	case "var", "local", "module":
+		if n := attr(1); n != "" {
+			return root + "." + n
+		}
+	case "data":
+		if a, b := attr(1), attr(2); a != "" && b != "" {
+			return "data." + a + "." + b
+		}
+	case "each", "count", "self", "path", "terraform":
+		return ""
+	default:
+		if strings.Contains(root, "_") && root == strings.ToLower(root) {
+			if n := attr(1); n != "" {
+				return root + "." + n
+			}
+		}
+	}
+	return ""
+}
+
+func refsOf(b *hclsyntax.Body, seen map[string]bool) {
+	for _, a := range b.Attributes {
+		for _, t := range a.Expr.Variables() {
+			if ad := address(t); ad != "" {
+				seen[ad] = true
+			}
+		}
+	}
+	for _, nb := range b.Blocks {
+		refsOf(nb.Body, seen)
+	}
+}
+
+func main() {
+	if len(os.Args) < 3 {
+		os.Stderr.WriteString("usage: tfhcl <root> <folder>...\n")
+		os.Exit(2)
+	}
+	root := os.Args[1]
+	out := Out{Tool: "hashicorp/hcl/v2", Files: map[string]*File{}}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, d := range bi.Deps {
+			if d.Path == "github.com/hashicorp/hcl/v2" {
+				out.Tool += " " + d.Version
+			}
+		}
+	}
+	for _, dir := range os.Args[2:] {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".tf") {
+				continue
+			}
+			p := filepath.Join(dir, e.Name())
+			r, err := filepath.Rel(root, p)
+			if err != nil {
+				r = p
+			}
+			r = filepath.ToSlash(r)
+			fo := &File{Blocks: []Block{}}
+			out.Files[r] = fo
+			src, err := os.ReadFile(p)
+			if err != nil {
+				fo.Error = err.Error()
+				continue
+			}
+			f, diags := hclsyntax.ParseConfig(src, p, hcl.Pos{Line: 1, Column: 1, Byte: 0})
+			if diags.HasErrors() {
+				fo.Error = diags.Error()
+			}
+			if f == nil {
+				continue
+			}
+			body, ok := f.Body.(*hclsyntax.Body)
+			if !ok {
+				continue
+			}
+			for _, b := range body.Blocks {
+				seen := map[string]bool{}
+				refsOf(b.Body, seen)
+				refs := make([]string, 0, len(seen))
+				for k := range seen {
+					refs = append(refs, k)
+				}
+				sort.Strings(refs)
+				rg := b.Range()
+				fo.Blocks = append(fo.Blocks, Block{Type: b.Type, Labels: b.Labels, Line: rg.Start.Line, End: rg.End.Line, Refs: refs})
+			}
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.Encode(out)
+}
+'''
 EXACT = {"enabled": True, "report": []}
 
 
 def helper_source(name):
-    files = {"go": ("go_helper.go", GO_HELPER), "java": ("JavaHelper.java", JAVA_HELPER), "ts": ("ts_helper.js", TS_HELPER)}
+    files = {"go": ("go_helper.go", GO_HELPER), "java": ("JavaHelper.java", JAVA_HELPER), "ts": ("ts_helper.js", TS_HELPER),
+             "tf": ("tf_helper.go", TF_HELPER)}
     fname, embedded = files[name]
     if embedded:
         return embedded
@@ -1607,9 +1943,12 @@ def run_helper(cmd, cwd, timeout, env=None):
         return None, "unreadable output"
 
 
-def exact_note(module, eco, ok, detail):
-    EXACT["report"].append({"module": module, "ecosystem": eco, "exact": ok, "detail": detail})
-    say(_c("32" if ok else "33", ("exact: " if ok else "patterns only: ") + detail))
+def exact_note(module, eco, ok, detail, level=None):
+    """level: "exact" (the ecosystem's own compiler/parser answered), "checked" (projmap's own reader with a
+    self-check, no official tool confirmed everything) or "patterns" (text patterns only)."""
+    level = level or ("exact" if ok else "patterns")
+    EXACT["report"].append({"module": module, "ecosystem": eco, "exact": ok, "level": level, "detail": detail})
+    say(_c("32" if ok else "33", level + ": " + detail))
 
 
 def go_exact(root, module):
@@ -1634,8 +1973,16 @@ def go_exact(root, module):
     if not data or not data.get("funcs"):
         exact_note(module, "Go", False, "the Go type checker could not read this module" + (f" ({why})" if why else ""))
         return None
-    exact_note(module, "Go", True, f"{data['tool']} resolved {len(data.get('calls') or [])} calls between "
-               f"{len(data['funcs'])} functions in {data['packages']} packages")
+    calls = data.get("calls") or []
+    iface = [c for c in calls if c.get("kind") == "interface"]
+    narrowed = [c for c in iface if c.get("all_impls", 0) > len(c.get("to") or [])]
+    extra = ""
+    if iface:
+        extra = (f"; {len(iface)} calls go through an interface: each one points to the implementations whose values"
+                 f" the code actually puts into an interface" + (f" ({len(narrowed)} narrowed that way, unused"
+                 " implementations left out)" if narrowed else ""))
+    exact_note(module, "Go", True, f"{data['tool']} resolved {len(calls)} calls between "
+               f"{len(data['funcs'])} functions in {data['packages']} packages" + extra)
     return data
 
 
@@ -1646,6 +1993,15 @@ GRADLE_INIT = """allprojects {
         def ss = p.extensions.findByName("sourceSets")
         if (ss != null && ss.findByName("main") != null) {
           println("PROJMAP_CP=" + ss.main.compileClasspath.files.join(File.pathSeparator))
+        }
+      }
+    }
+    p.tasks.register("projmapRuntime") {
+      if (p.tasks.findByName("classes") != null) { dependsOn("classes") }
+      doLast {
+        def ss = p.extensions.findByName("sourceSets")
+        if (ss != null && ss.findByName("main") != null) {
+          println("PROJMAP_RT=" + p.projectDir + "|" + ss.main.runtimeClasspath.files.join(File.pathSeparator))
         }
       }
     }
@@ -1741,6 +2097,152 @@ def java_exact(root, module):
         f"; without the library classpath ({cp_why}), so only the project's own code is typed"
     exact_note(module, "Spring Boot", True, detail)
     return data
+
+
+def java_runtime(root, app_dir):
+    """Compiled classes + runtime classpath of the module that holds the Spring Boot application, from the
+    build tool, offline. Compiling writes the usual build output (build/ or target/), like an IDE build."""
+    tmp = tempfile.mkdtemp(prefix="projmap-rt-")
+    try:
+        if any(os.path.isfile(os.path.join(root, f)) for f in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")):
+            gw = os.path.join(root, "gradlew.bat" if os.name == "nt" else "gradlew")
+            exe = gw if os.path.isfile(gw) else shutil.which("gradle")
+            if not exe:
+                return "", "Gradle not found"
+            init = os.path.join(tmp, "projmap.init.gradle")
+            with open(init, "w", encoding="utf-8") as fh:
+                fh.write(GRADLE_INIT)
+            say("Asking Gradle (offline) to compile and give the runtime classpath...")
+            try:
+                r = subprocess.run(tool_cmd(exe) + ["-q", "--offline", "-I", init, "projmapRuntime"], cwd=root,
+                                   capture_output=True, text=True, timeout=900, encoding="utf-8", errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return "", f"Gradle did not answer ({e.__class__.__name__})"
+            found = [l.split("=", 1)[1].split("|", 1) for l in (r.stdout or "").splitlines() if l.startswith("PROJMAP_RT=")]
+            if not found:
+                lines = [l for l in (r.stderr or "").splitlines() if l.strip() and not l.startswith(("Picked up", "OpenJDK"))]
+                wrong = next((i for i, l in enumerate(lines) if "What went wrong" in l), None)
+                err = lines[wrong + 1:] if wrong is not None else lines
+                return "", "Gradle could not compile offline" + (f": {err[0][:160].rstrip(':')}" if err else "")
+            app = os.path.abspath(app_dir)
+            best = max(found, key=lambda x: len(x[0]) if app.startswith(os.path.abspath(x[0])) else -1)
+            return best[1], ""
+        if os.path.isfile(os.path.join(root, "pom.xml")):
+            mw = os.path.join(root, "mvnw.cmd" if os.name == "nt" else "mvnw")
+            exe = mw if os.path.isfile(mw) else shutil.which("mvn")
+            if not exe:
+                return "", "Maven not found"
+            outf = os.path.join(tmp, "rt.txt")
+            mod = rel(root, app_dir)
+            sel = ["-pl", mod, "-am"] if mod not in (".", "") else []
+            say("Asking Maven (offline) to compile and give the runtime classpath...")
+            try:
+                r = subprocess.run(tool_cmd(exe) + ["-q", "-o"] + sel + ["compile", "dependency:build-classpath",
+                                   "-Dmdep.outputFile=" + outf, "-Dmdep.includeScope=runtime"],
+                                   cwd=root, capture_output=True, text=True, timeout=900, encoding="utf-8", errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return "", f"Maven did not answer ({e.__class__.__name__})"
+            txt = read(outf).strip() if os.path.isfile(outf) else ""
+            if not txt:
+                err = [l for l in (r.stdout or "").splitlines() + (r.stderr or "").splitlines() if "ERROR" in l]
+                return "", "Maven could not compile offline" + (f": {err[0][:160]}" if err else "")
+            classes = os.path.join(app_dir, "target", "classes")
+            return classes + os.pathsep + txt.replace("\n", os.pathsep), ""
+        return "", "no Gradle or Maven build file"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+AOT_SAFE_ARGS = [  # keep build-time processing offline: no config server, vault or service registry lookups
+    "--spring.cloud.config.enabled=false", "--spring.cloud.config.import-check.enabled=false",
+    "--spring.cloud.vault.enabled=false", "--spring.cloud.consul.enabled=false",
+    "--spring.cloud.kubernetes.enabled=false", "--eureka.client.enabled=false",
+    "--spring.cloud.aws.secretsmanager.enabled=false", "--spring.cloud.aws.parameterstore.enabled=false",
+]
+
+
+def parse_aot_sources(src_dir):
+    """Bean definitions from the code Spring's AOT processor generates: *__BeanFactoryRegistrations.java
+    registers every bean by name, *__BeanDefinitions.java says its type and whether it is @Primary."""
+    defs, regs = {}, []
+    for dp, _, files in os.walk(src_dir):
+        for f in files:
+            if not f.endswith(".java"):
+                continue
+            txt = read(os.path.join(dp, f)) or ""
+            pkg = (re.search(r"^\s*package\s+([\w.]+)\s*;", txt, re.M) or [None, ""])[1]
+            imports = {m.group(1).rsplit(".", 1)[-1]: m.group(1) for m in re.finditer(r"^\s*import\s+([\w.]+)\s*;", txt, re.M)}
+
+            def fq(n, imports=imports, pkg=pkg):
+                if "." in n and n[0].islower():
+                    return n   # already fully qualified
+                head = n.split(".")[0]
+                return imports.get(head, (pkg + "." if pkg else "") + head) + n[len(head):]
+            if "__BeanDefinitions" in f:
+                cls_fq = (pkg + "." if pkg else "") + f[:-5]
+                for m in re.finditer(r"public\s+static\s+BeanDefinition\s+get(\w+)BeanDefinition\s*\(\s*\)\s*\{", txt):
+                    body = txt[m.end():match_close(txt, m.end() - 1)]
+                    t = re.search(r"new\s+RootBeanDefinition\s*\(\s*([\w.]+)\.class", body)
+                    g = re.search(r"forClassWithGenerics\s*\(\s*[\w.]+\.class\s*,\s*([\w.]+)\.class", body)
+                    # factory beans (repositories, Feign clients...) name the real type as a generic argument or
+                    # as a "factoryBeanObjectType" attribute: every type mentioned counts
+                    mentions = {fq(x) for x in re.findall(r"([\w.]+)\.class\b", body)} | \
+                        set(re.findall(r'"((?:[a-z_]\w*\.)+[A-Z]\w*)"', body))
+                    defs[(cls_fq, m.group(1))] = {"type": fq(t.group(1)) if t else "", "target": fq(g.group(1)) if g else "",
+                                                  "mentions": sorted(mentions), "primary": "setPrimary(true)" in body}
+            for m in re.finditer(r'registerBeanDefinition\(\s*"([^"]+)"\s*,\s*([\w.]+?__BeanDefinitions)((?:\.\w+)*)\.get(\w+)BeanDefinition\(\)', txt):
+                regs.append((m.group(1), fq(m.group(2)), m.group(4)))
+    beans = {}
+    for name, cls_fq, getter in regs:
+        d = defs.get((cls_fq, getter)) or next((v for (c, gname), v in defs.items() if gname == getter and c.endswith(cls_fq.rsplit(".", 1)[-1])), {})
+        beans[name] = {"type": d.get("type", ""), "target": d.get("target", ""), "mentions": d.get("mentions", []),
+                       "primary": bool(d.get("primary"))}
+    return beans
+
+
+def spring_aot(root, module, app_dir, main_fqn, profiles):
+    """Spring's own answer to "which beans exist", per profile, without starting the application:
+    Spring's ahead-of-time processor (the step Spring Boot uses to build native images) prepares the
+    application context and evaluates every @Conditional and @Profile, but creates no bean instances,
+    so nothing connects to a database, a queue or any other service and no credentials are needed."""
+    java = shutil.which("java")
+    if not EXACT["enabled"] or not java:
+        return None, "Java not installed" if EXACT["enabled"] else "exact mode turned off"
+    cp, why = java_runtime(root, app_dir)
+    if not cp:
+        return None, why
+    jars = [os.path.basename(x) for x in cp.split(os.pathsep)]
+    boot = next((j for j in jars if re.match(r"spring-boot-\d", j)), "")
+    mv = re.match(r"spring-boot-(\d+)", boot)
+    if boot and mv and int(mv.group(1)) < 3:
+        return None, f"Spring's build-time processor needs Spring Boot 3 or later (this project uses {boot[12:-4]})"
+    result = {"tool": "Spring AOT " + (boot[12:-4] if boot else ""), "main": main_fqn, "profiles": {}, "errors": {}}
+    for prof in profiles:
+        tmp = tempfile.mkdtemp(prefix="projmap-aot-")
+        try:
+            outs = [os.path.join(tmp, x) for x in ("src", "res", "cls")]
+            args = [java, "-cp", cp, "org.springframework.boot.SpringApplicationAotProcessor", main_fqn] + outs + \
+                   ["projmap", "app"] + (["--spring.profiles.active=" + prof] if prof != "default" else []) + AOT_SAFE_ARGS
+            say(f"Asking Spring which beans exist for profile '{prof}' (build-time processing, nothing is started)...")
+            try:
+                r = subprocess.run(args, cwd=app_dir, capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace",
+                                   env=dict(os.environ, SPRING_MAIN_BANNER_MODE="off"))
+                code = r.returncode
+            except (OSError, subprocess.TimeoutExpired) as e:
+                result["errors"][prof] = str(e)[:200]
+                continue
+            beans = parse_aot_sources(outs[0])
+            if code != 0 or not beans:
+                lines = [l.strip() for l in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if l.strip()]
+                cause = [l for l in lines if re.search(r"(Exception|Error)[:\s]", l) and not l.startswith("at ")]
+                result["errors"][prof] = (cause[-1] if cause else (lines[-1] if lines else f"exit {code}"))[:240]
+                continue
+            result["profiles"][prof] = beans
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if not result["profiles"]:
+        return None, "Spring's build-time processor failed: " + "; ".join(f"{p}: {e}" for p, e in list(result["errors"].items())[:2])
+    return result, ""
 
 
 def _find_files(base, name_tail, max_depth, limit=3):
@@ -1852,49 +2354,181 @@ def ts_exact(root, module):
     return data
 
 
-def terraform_check(root, module, stacks, check=""):
-    """Terraform's dependency order comes only from references in the configuration (and
-    depends_on); projmap reads the whole HCL configuration, so it sees every one of them. If Terraform
-    is installed and a stack was already initialised (terraform init), `terraform validate` confirms
-    the configuration is consistent. validate never reads state or contacts the cloud."""
-    detail = (f"projmap's own HCL reader (not HashiCorp's parser) read {len(stacks)} folder(s): every reference and "
-              "depends_on, which is all Terraform itself uses to order its work"
-              + (f"; self-check: {check}" if check else "")
-              + ". This is the configuration, not what is deployed: optional blocks are marked, and real state or effective "
-              "IAM permissions need terraform plan/state")
-    tf = shutil.which("terraform") if EXACT["enabled"] else None
-    checked, bad, stale = [], [], []
-    if tf:
-        for st in stacks:
-            d = os.path.join(root, st) if st != "." else root
-            if not os.path.isdir(os.path.join(d, ".terraform")):
-                continue
+def user_cache_dir():
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    d = os.path.join(base, "projmap")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def tf_hcl_binary():
+    """HashiCorp's HCL parser (github.com/hashicorp/hcl/v2, the parser inside Terraform), compiled once with
+    the Go on this machine and kept in the user's cache folder. Building it is the only step in projmap that
+    downloads anything: the hcl library, through the Go module proxy configured here (GOPROXY), like any
+    `go build`. PROJMAP_TFHCL can point to a binary built elsewhere."""
+    pre = os.environ.get("PROJMAP_TFHCL")
+    if pre:
+        return (pre, "") if os.path.isfile(pre) else (None, f"PROJMAP_TFHCL points to a missing file ({pre})")
+    go = shutil.which("go")
+    if not go:
+        return None, "Go is not installed, so HashiCorp's HCL parser could not be built"
+    src = helper_source("tf")
+    tag = hashlib.sha1(src.encode("utf-8")).hexdigest()[:10]
+    exe = os.path.join(user_cache_dir(), f"tfhcl-{tag}" + (".exe" if os.name == "nt" else ""))
+    if os.path.isfile(exe):
+        return exe, ""
+    tmp = tempfile.mkdtemp(prefix="projmap-tfhcl-")
+    try:
+        with open(os.path.join(tmp, "main.go"), "w", encoding="utf-8") as fh:
+            fh.write(src)
+        with open(os.path.join(tmp, "go.mod"), "w", encoding="utf-8") as fh:
+            fh.write("module projmaptfhcl\n\ngo 1.18\n\nrequire github.com/hashicorp/hcl/v2 v2.20.1\n")
+        say("Building HashiCorp's HCL parser once (downloads the hcl library through your Go proxy)...")
+        env = dict(os.environ, GOTOOLCHAIN="local", GOFLAGS="-mod=mod", GOWORK="off")
+        for cmd in (["mod", "tidy"], ["build", "-o", exe, "."]):
             try:
-                r = subprocess.run(tool_cmd(tf) + ["-chdir=" + d, "validate", "-json", "-no-color"], capture_output=True,
-                                   text=True, timeout=180, env=dict(os.environ, TF_IN_AUTOMATION="1", TF_INPUT="0"))
-                res = json.loads(r.stdout or "{}")
-            except (OSError, subprocess.TimeoutExpired, ValueError):
+                r = subprocess.run(tool_cmd(go) + cmd, cwd=tmp, capture_output=True, text=True, timeout=600, env=env,
+                                   encoding="utf-8", errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return None, f"building HashiCorp's HCL parser failed ({e})"
+            if r.returncode != 0:
+                err = [x for x in (r.stderr or "").splitlines() if x.strip() and not x.startswith("go: downloading")]
+                return None, "building HashiCorp's HCL parser failed: " + (err[-1] if err else f"exit {r.returncode}")[:220]
+        return exe, ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tf_hcl_read(root, dirs):
+    if not EXACT["enabled"]:
+        return None, "exact mode turned off (--no-exact)"
+    exe, why = tf_hcl_binary()
+    if not exe:
+        return None, why
+    data = None
+    for i in range(0, len(dirs), 200):
+        part, why = run_helper([exe, root] + dirs[i:i + 200], root, 300)
+        if not part:
+            return None, "HashiCorp's HCL parser could not run" + (f" ({why})" if why else "")
+        if data is None:
+            data = part
+        else:
+            data["files"].update(part.get("files") or {})
+    return data, ""
+
+
+TF_COPY_SKIP = {".git", ".terraform", "node_modules", "target", "build", "dist", ".idea", ".vscode", "__pycache__"}
+
+
+def tf_cli(root, stacks, have_init):
+    """Terraform's own answer, without credentials: for stacks never initialised on this machine (or with an
+    old init), the repository is copied to a temporary folder and `terraform init -backend=false` runs there.
+    -backend=false means no state and no cloud account are touched; it only downloads providers and modules,
+    from the registry or the mirror in your Terraform CLI configuration. Then `terraform validate` runs.
+    Your project folder is not changed. Returns (copy folder or None, {stack: result})."""
+    tf = shutil.which("terraform") if EXACT["enabled"] else None
+    res = {}
+    if not tf:
+        return None, res
+    env = dict(os.environ, TF_IN_AUTOMATION="1", TF_INPUT="0", CHECKPOINT_DISABLE="1")
+    if not env.get("TF_PLUGIN_CACHE_DIR"):
+        cache = os.path.join(user_cache_dir(), "terraform-plugins")
+        os.makedirs(cache, exist_ok=True)
+        env["TF_PLUGIN_CACHE_DIR"] = cache   # providers are downloaded once, not once per stack
+
+    def tfrun(args, d, timeout):
+        try:
+            return subprocess.run(tool_cmd(tf) + ["-chdir=" + d] + args, capture_output=True, text=True, timeout=timeout,
+                                  env=env, encoding="utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return subprocess.CompletedProcess(args, 1, "", str(e))
+
+    def validate(d):
+        r = tfrun(["validate", "-json", "-no-color"], d, 300)
+        try:
+            v = json.loads(r.stdout or "{}")
+        except ValueError:
+            return None, ["validate output not readable"]
+        msgs = sorted({x.get("summary", "") + (f" ({x['range']['filename']}:{x['range']['start']['line']})"
+                                               if x.get("range") else "")
+                       for x in v.get("diagnostics", []) if x.get("severity") == "error"})
+        return bool(v.get("valid")), msgs
+
+    stale_re = re.compile(r"(?i)missing required provider|module not installed|not installed|reinitiali[sz]ation required|"
+                          r"inconsistent dependency lock|provider .* not available|terraform init")
+    todo = []
+    for st in stacks:
+        d = os.path.join(root, st) if st != "." else root
+        if st in have_init:
+            ok, msgs = validate(d)
+            if ok is not None and (ok or not all(stale_re.search(m) for m in msgs)):
+                res[st] = {"where": "your existing terraform init", "init": True, "valid": ok, "errors": msgs, "dir": d}
                 continue
-            msgs = [x.get("summary", "") for x in res.get("diagnostics", []) if x.get("severity") == "error"]
-            # these mean `terraform init` on this machine is incomplete or old, not that the code is wrong
-            if msgs and all(re.search(r"(?i)missing required provider|module not installed|reinitiali[sz]ation required|"
-                                      r"inconsistent dependency lock|provider .* not available|init", m) for m in msgs):
-                stale.append(st)
-                continue
-            checked.append(st)
-            if not res.get("valid", True):
-                bad.append(f"{st}: " + "; ".join(sorted(set(msgs))[:2]))
-        if checked:
-            detail += f"; terraform validate confirmed {len(checked) - len(bad)} of {len(checked)} initialised stacks"
-            if bad:
-                detail += " (problems: " + " | ".join(bad[:3]) + ")"
-        if stale:
-            detail += ("; terraform validate could not check " + ", ".join(stale[:3]) +
-                       " because its terraform init on this machine is incomplete or old (providers not downloaded)."
-                       " This does not change the map; run terraform init there if you want the check")
-        if not checked and not stale:
-            detail += "; terraform validate was not run because no stack has been initialised here (terraform init)"
-    exact_note(module, "Terraform", True, detail)
+        todo.append(st)
+    if not todo:
+        return None, res
+    copy = os.path.join(tempfile.mkdtemp(prefix="projmap-tf-"), "repo")
+    try:
+        shutil.copytree(root, copy, ignore=lambda d, names: [n for n in names if n in TF_COPY_SKIP], symlinks=True)
+    except (OSError, shutil.Error) as e:
+        for st in todo:
+            res[st] = {"init": False, "error": f"could not copy the project to a temporary folder ({e})"}
+        return None, res
+    say(f"Running terraform init -backend=false in a temporary copy ({len(todo)} stack(s); no state, no cloud account)...")
+    for st in todo:
+        d = os.path.join(copy, st) if st != "." else copy
+        r = tfrun(["init", "-backend=false", "-input=false", "-no-color"], d, 900)
+        if r.returncode != 0:
+            lines = [x.strip() for x in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if x.strip()]
+            err = next((x for x in lines if x.startswith("Error:")), lines[-1] if lines else f"exit {r.returncode}")
+            res[st] = {"where": "terraform init -backend=false (temporary copy)", "init": False, "error": err[:240], "dir": d}
+            continue
+        ok, msgs = validate(d)
+        res[st] = {"where": "terraform init -backend=false (temporary copy)", "init": True, "valid": bool(ok),
+                   "errors": msgs, "dir": d}
+    return copy, res
+
+
+def terraform_report(module, n_stacks, n_roots, check, hcl, cli, tf_installed):
+    """One honest line: who read the configuration, and whether Terraform itself confirmed it."""
+    parts, reader_exact = [], False
+    if hcl.get("ok"):
+        reader_exact = not hcl.get("blocks_diff") and not hcl.get("errors")
+        parts.append(f"{hcl['tool']} (the parser inside Terraform) read {hcl['files']} files in {n_stacks} folder(s): "
+                     + ("every block and reference matches projmap's reader" if reader_exact and not hcl.get("refs_fixed")
+                        else f"{hcl['refs_fixed']} reference(s) corrected from it" if reader_exact else
+                        "; ".join(hcl.get("errors", [])[:2] + hcl.get("blocks_diff", [])[:3])))
+    else:
+        parts.append(f"projmap's own HCL reader read {n_stacks} folder(s)" + (f"; self-check: {check}" if check else "")
+                     + (f". HashiCorp's parser was not used: {hcl.get('why')}" if hcl.get("why") else ""))
+    good = [s for s, r in cli.items() if r.get("init") and r.get("valid")]
+    bad = [f"{s}: " + "; ".join(r.get("errors", [])[:2]) for s, r in cli.items() if r.get("init") and not r.get("valid")]
+    noinit = [f"{s}: {r.get('error', '')}" for s, r in cli.items() if not r.get("init")]
+    if cli:
+        parts.append(f"terraform validate passed in {len(good)} of {len(cli)} stack(s)"
+                     + (" (" + "; ".join(sorted({r['where'] for r in cli.values() if r.get('where')})) + ")" if good else ""))
+        if bad:
+            parts.append("Terraform reports problems: " + " | ".join(bad[:3]))
+        if noinit:
+            parts.append("terraform init could not prepare " + " | ".join(noinit[:3])
+                         + ". Usually the provider registry or a private module source cannot be reached from here")
+    elif not tf_installed:
+        parts.append("terraform validate was not run: Terraform is not installed here" +
+                     ("" if EXACT["enabled"] else " or --no-exact was used"))
+    validated = bool(cli) and len(good) == n_roots
+    if reader_exact and validated:
+        label, ok = "✓ Exact (HashiCorp parser + terraform validate)", True
+    elif reader_exact:
+        label, ok = "✓ Exact reading (HashiCorp parser), not validated by Terraform", True
+    elif validated:
+        label, ok = "✓ Checked (projmap reader) + validated by Terraform", True
+    else:
+        label, ok = "◆ Checked (projmap reader, not Terraform)", True
+    parts.append("This is the configuration, not what is deployed: real state and effective permissions only exist at run time")
+    detail = ". ".join(parts)
+    EXACT["report"].append({"module": module, "ecosystem": "Terraform", "exact": ok,
+                            "level": "exact" if reader_exact else "checked", "label": label, "detail": detail})
+    say(_c("32", label + ": " + detail))
 
 
 class Model:
@@ -1903,6 +2537,7 @@ class Model:
         self.extra_seq = {}     # order already known exactly (e.g. a state machine definition)
         self.exact_calls = {}   # caller node -> [{to, line, col, eline, ecol, par, cond, loop, defer}] from a compiler
         self.exact_edges = set()
+        self.spring_beans = {}  # module -> beans Spring's build-time processor reported, per profile
         self.nodes = {}
         self.edges = {}
         self.entries = []
@@ -2182,7 +2817,10 @@ class Model:
             groups[g]["members"].append(nid)
             # the most "upstream" kind wins for display
         edges = {}
+        code = {"controller", "service", "repository", "component", "client", "page", "handler", "function", "hook"}
         for (a, b), lbl in self.edges.items():
+            if self.nodes[a]["kind"] in code and self.nodes[b]["kind"] in code and (a, b) not in self.exact_edges:
+                continue   # calls the compiler did not confirm are not drawn (see the flow banners)
             ga, gb = node_group[a], node_group[b]
             if ga != gb:
                 edges[(ga, gb)] = edges.get((ga, gb), 0) + 1
@@ -2681,6 +3319,8 @@ class SpringAnalyzer:
                         tos.append((simple[tf], tm, cls[tf]))
                 calls.setdefault((simple[fq], m), []).append(dict(c, to=tos))
         self.exact = {"classes": {c["name"]: c for c in cls.values()}, "calls": calls}
+        self.fqn = {c["name"]: fqn for fqn, c in cls.items()}
+        self.load_aot()
         # annotation values worked out by the compiler (constants resolved) replace the raw text
         for name, ec in self.exact["classes"].items():
             c = self.classes.get(name)
@@ -2691,6 +3331,82 @@ class SpringAnalyzer:
                 for meth in c["methods"].get(em["name"], []):
                     if abs((meth.get("line") or 0) - em["line"]) <= 3 or len(c["methods"][em["name"]]) == 1:
                         self._exact_anns(meth["anns"], em.get("anns") or {})
+
+    STEREOTYPES = ("Component", "Service", "Repository", "Controller", "RestController", "Configuration")
+
+    def load_aot(self):
+        """Which beans Spring itself creates, per profile (see spring_aot)."""
+        self.aot = None
+        app = next((c for c in self.classes.values() if "SpringBootApplication" in c["anns"]), None)
+        if not app or not getattr(self, "fqn", {}).get(app["name"]):
+            return
+        app_file = os.path.join(self.proot, app["file"])
+        app_dir = os.path.dirname(app_file)
+        while app_dir and not any(os.path.isfile(os.path.join(app_dir, b)) for b in
+                                  ("build.gradle", "build.gradle.kts", "pom.xml")) and len(app_dir) > len(os.path.abspath(self.root)):
+            app_dir = os.path.dirname(app_dir)
+        profiles = ["default"]
+        for path in walk(self.root, (".yml", ".yaml", ".properties")):
+            mp = re.match(r"application-([\w.-]+)\.(ya?ml|properties)$", os.path.basename(path))
+            if mp and "test" not in path.replace("\\", "/").split("/src/")[-1].split("/")[0] and mp.group(1) not in profiles:
+                profiles.append(mp.group(1))
+        data, why = spring_aot(self.root, self.module, app_dir, self.fqn[app["name"]], profiles[:8])
+        if not data:
+            EXACT["report"].append({"module": self.module, "ecosystem": "Spring beans", "exact": False, "level": "patterns",
+                                    "label": "⚠ Beans not confirmed by Spring",
+                                    "detail": f"Spring's build-time processor was not used: {why}. Calls through an interface with "
+                                              "several implementations show every candidate"})
+            say(_c("33", f"beans not confirmed by Spring: {why}"))
+            return
+        base = self.fqn[app["name"]].rsplit(".", 1)[0]
+        own = {}
+        for prof, beans in data["profiles"].items():
+            for name, b in beans.items():
+                for t in ({b["type"], b["target"]} | set(b.get("mentions") or [])) - {""}:
+                    if t.startswith(base + ".") or t in self.fqn.values():
+                        e = own.setdefault(t, {"type": t, "names": set(), "profiles": set(), "primary": False})
+                        e["names"].add(name)
+                        e["profiles"].add(prof)
+                        e["primary"] |= b["primary"]
+        self.aot = {"profiles": list(data["profiles"]), "own": own, "errors": data["errors"],
+                    "counts": {p: len(b) for p, b in data["profiles"].items()}}
+        varying = [e for e in own.values() if len(e["profiles"]) < len(data["profiles"])]
+        detail = (f"{data['tool']} prepared the application for {len(data['profiles'])} profile(s) "
+                  f"({', '.join(data['profiles'])}) without starting it: "
+                  + ", ".join(f"{p}: {n} beans" for p, n in self.aot["counts"].items())
+                  + f"; {len(own)} of them are this project's classes" + (f", {len(varying)} exist only in some profiles" if varying else "")
+                  + ". Interface calls point only to implementations Spring really creates")
+        if data["errors"]:
+            detail += ". Not processed: " + "; ".join(f"{p} ({e})" for p, e in list(data["errors"].items())[:3])
+        EXACT["report"].append({"module": self.module, "ecosystem": "Spring beans", "exact": True, "level": "exact",
+                                "label": "✓ Exact (from Spring itself)", "detail": detail})
+        say(_c("32", "beans from Spring itself: " + detail))
+        self.m.spring_beans[self.module] = {
+            "profiles": self.aot["profiles"], "errors": data["errors"],
+            "beans": sorted(({"type": e["type"], "names": sorted(e["names"]), "profiles": sorted(e["profiles"]),
+                              "primary": e["primary"]} for e in own.values()), key=lambda e: e["type"]),
+            "never": sorted(self.fqn[c["name"]] for c in self.classes.values()
+                            if c["name"] in self.fqn and self.bean_profiles(c) == [])}
+
+    def bean_note(self, c):
+        bp = self.bean_profiles(c)
+        if bp is None:
+            return ""
+        if not bp:
+            return ". Spring does not create this class as a bean in any profile checked (its conditions are off)"
+        if len(bp) < len(self.aot["profiles"]):
+            return f". Spring creates this bean only in profile(s): {', '.join(bp)}"
+        return ". Spring creates this bean in every profile checked"
+
+    def bean_profiles(self, c):
+        """None when unknown; otherwise the profiles in which Spring creates this class as a bean."""
+        if not getattr(self, "aot", None):
+            return None
+        fq = self.fqn.get(c["name"])
+        e = self.aot["own"].get(fq)
+        if e:
+            return sorted(e["profiles"])
+        return [] if any(a in c["anns"] for a in self.STEREOTYPES) else None
 
     @staticmethod
     def _exact_anns(anns, exact):
@@ -2887,7 +3603,8 @@ class SpringAnalyzer:
         self.m.node(nid, f"{c['name']}.{mname}()", kind, c["file"], line, c["name"],
                     module=self.module, snippet=snip, symbol=f"{c['name']}.{mname}()",
                     detail=f"{c['kw']} {c['name']} ({kind})"
-                           + (f", implements {', '.join(c['supers'][:3])}" if c["supers"] and c["kind"] not in ("repository",) else ""))
+                           + (f", implements {', '.join(c['supers'][:3])}" if c["supers"] and c["kind"] not in ("repository",) else "")
+                           + self.bean_note(c))
         return nid
 
     MODEL_PKG = re.compile(r"\.(model|models|dto|dtos|entity|entities|domain|vo|request|response|payload)\.")
@@ -2915,12 +3632,21 @@ class SpringAnalyzer:
                     if tm in ("toString", "hashCode", "equals", "builder", "build"):
                         continue
                     targets.append((tc, tm))
+                if len(targets) > 1 and getattr(self, "aot", None):
+                    # Spring knows which implementations really are beans: drop the ones it never creates
+                    real = [t for t in targets if self.bean_profiles(t[0]) != []]
+                    if real:
+                        targets = real
                 for tc, tm in targets:
                     tid = self.link(src_id, tc, tm)
                     if not tid:
                         continue
-                    if len(targets) > 1:
-                        self.m.edges[(src_id, tid)] = f"1 of {len(targets)}"
+                    bp = self.bean_profiles(tc) if getattr(self, "aot", None) else None
+                    # say "only in <profiles>" where the target exists in fewer profiles than the caller
+                    only = f"only in {', '.join(bp)}" if bp and set(bp) != set(self.bean_profiles(c) or self.aot["profiles"]) \
+                        and len(bp) < len(self.aot["profiles"]) else ""
+                    if len(targets) > 1 or only:
+                        self.m.edges[(src_id, tid)] = " · ".join(x for x in (f"1 of {len(targets)}" if len(targets) > 1 else "", only) if x)
                     self.m.exact_edges.add((src_id, tid))
                     self.m.exact_calls.setdefault(src_id, []).append(
                         {"to": tid, "line": call["line"], "col": call["col"], "eline": call["eline"], "ecol": call["ecol"],
@@ -3174,7 +3900,7 @@ class SpringAnalyzer:
 # Go (gin, echo, chi, gorilla/mux, fiber, net/http)
 # ==========================================================================
 
-GO_FUNC_RE = re.compile(r"^func\s*(?:\(\s*(\w+)?\s*\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\(", re.M)
+GO_FUNC_RE = re.compile(r"^func\s*(?:\(\s*(?:(\w+)(?:\s+|\s*(?=\*)))?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\(", re.M)
 GO_ROUTER_CTORS = re.compile(r"(\w+)\s*:?=\s*(?:gin\.(?:Default|New)|chi\.NewRouter|chi\.NewMux|mux\.NewRouter|"
                              r"echo\.New|fiber\.New|http\.NewServeMux|httprouter\.New)\s*\(")
 GO_ROUTER_TYPES = re.compile(r"\*?(?:gin\.(?:Engine|RouterGroup|IRouter\w*)|chi\.(?:Router|Mux)|mux\.Router|"
@@ -3648,6 +4374,20 @@ class GoAnalyzer:
                 key = (info["pkg"], "", tok) if (info["pkg"], "", tok) in self.funcs else None
             if key:
                 return self.fnode(key)
+        # an http.Handler value (handler{...}, &pkg.Handler{...}, NewHandler(...)): its ServeHTTP method
+        # (or a type's only method named Handle/Serve) is what runs
+        for tm in re.finditer(r"&?\s*(?:(\w+)\.)?([A-Za-z_]\w*)\s*(\{|\()", expr_m):
+            pk, name = tm.group(1), tm.group(2)
+            typ = name
+            if tm.group(3) == "(":
+                k = next((k for k in self.by_name.get(name, []) if not k[1] and (not pk or k[0] == pk)), None)
+                sig = self.funcs[k]["sig"] if k else ""
+                rm_ = re.search(r"\)\s*\(?\s*\*?(?:\w+\.)?(\w+)\s*[,)]?\s*$", sig)
+                typ = rm_.group(1) if rm_ else name
+            for meth in ("ServeHTTP", "Handle", "Serve"):
+                key = next((k for k in self.by_name.get(meth, []) if k[1] == typ and (not pk or k[0] == pk)), None)
+                if key:
+                    return self.fnode(key)
         nid = f"{self.module}:go:unresolved:{expr.strip()[:60]}"
         self.m.node(nid, expr.strip()[:60] or "handler", "controller", f["rel"], info["line"],
                     module=self.module, detail="handler expression not resolved to a function")
@@ -4711,8 +5451,20 @@ class TerraformAnalyzer:
         for d in sorted(tf_dirs(self.root)):
             self.parse_stack(d)
         self.n_own = len(self.stacks)
+        own = list(self.stacks.values())
+        called = {mc["local"] for st in own for mc in st["modules"].values() if mc["local"]}
+        self.roots = sorted(st["rel"] for st in own if st["rel"] not in called or st["backend"])
+        mj = lambda d: os.path.join(d, ".terraform", "modules", "modules.json")
+        have_init = {r for r in self.roots if os.path.isdir(os.path.join(self.stacks[r]["dir"], ".terraform"))}
+        self.tf_copy, self.tf_cli = tf_cli(self.proot, self.roots, have_init)
+        if self.tf_copy:
+            PATH_ALIAS.append((self.tf_copy, os.path.abspath(self.proot)))
         for st in list(self.stacks.values()):
-            self.attach_downloaded(st, st["dir"], "")
+            wd = st["dir"]
+            r = self.tf_cli.get(st["rel"]) or {}
+            if not os.path.isfile(mj(wd)) and r.get("init") and r.get("dir") and os.path.isfile(mj(r["dir"])):
+                wd = r["dir"]   # modules downloaded by terraform init in the temporary copy
+            self.attach_downloaded(st, wd, "")
         called = set()
         for st in self.stacks.values():
             for mc in st["modules"].values():
@@ -4731,13 +5483,82 @@ class TerraformAnalyzer:
             if not st.get("downloaded"):
                 self.step_functions(st)
         self.env_families()
-        terraform_check(self.proot, self.module, sorted(r for r, x in self.stacks.items() if not x.get("downloaded")),
-                        self.self_check())
+        own = [st for st in self.stacks.values() if not st.get("downloaded")]
+        hc, why = tf_hcl_read(os.path.abspath(self.proot), [os.path.abspath(st["dir"]) for st in own])
+        self.hcl = self.cross_check(hc, own) if hc else {"ok": False, "why": why}
+        terraform_report(self.module, len(own), len(self.roots), self.self_check(), self.hcl, self.tf_cli,
+                         bool(shutil.which("terraform")))
+        if self.tf_copy:
+            shutil.rmtree(os.path.dirname(self.tf_copy), ignore_errors=True)
         return self
+
+    @staticmethod
+    def raw_refs(expr):
+        out = set()
+        for m in TF_REF_RE.finditer(expr):
+            if m.group(1):
+                out.add(f"{m.group(1)}.{m.group(2)}")
+            elif m.group(4):
+                out.add(f"data.{m.group(4)}.{m.group(5)}")
+            elif m.group(6):
+                out.add(f"{m.group(6)}.{m.group(7)}")
+        return out
+
+    def cross_check(self, hc, own):
+        """Compare projmap's reader with HashiCorp's parser block by block. Where they differ, HashiCorp's
+        parser wins: references it sees are added, references it does not see are removed."""
+        mine = {}
+        for st in own:
+            for coll, typ in ((st["resources"], "resource"), (st["data"], "data")):
+                for addr, r in coll.items():
+                    mine[(r["file"], typ, (r["type"], r["name"]))] = (st, addr, r)
+            for name, mc in st["modules"].items():
+                mine[(mc["file"], "module", (name,))] = (st, "module." + name, mc)
+        theirs, errors, nfiles = {}, [], 0
+        for fname, fo in (hc.get("files") or {}).items():
+            nfiles += 1
+            if fo.get("error"):
+                errors.append(f"{fname}: {fo['error'].splitlines()[0][:150]}")
+            for b in fo.get("blocks") or []:
+                labs = tuple(b.get("labels") or [])
+                if b["type"] in ("resource", "data") and len(labs) >= 2:
+                    theirs[(fname, b["type"], labs[:2])] = set(b.get("refs") or [])
+                elif b["type"] == "module" and labs:
+                    theirs[(fname, "module", labs[:1])] = set(b.get("refs") or [])
+        diff = [f"projmap missed {k[1]} {'.'.join(k[2])} ({k[0]})" for k in theirs if k not in mine]
+        diff += [f"not a block for HashiCorp's parser: {'.'.join(k[2])} ({k[0]})" for k in mine if k not in theirs]
+
+        def targets(st, refs):
+            out = set()
+            for ref in refs:
+                if ref.startswith("local."):
+                    out |= {a for a, _ in self.refs(st, ref)[0]}
+                elif not ref.startswith("var."):
+                    out.add(ref)
+            return out
+        fixed = 0
+        for key, hrefs in theirs.items():
+            if key not in mine:
+                continue
+            st, addr, r = mine[key]
+            mrefs = self.raw_refs(" ".join(e for a, e, _ in r["attrs"] if a not in ("source", "version")))
+            if mrefs == hrefs:
+                continue
+            fixed += len(mrefs ^ hrefs)
+            src = self.nid(st, addr)
+            want, have = targets(st, hrefs), targets(st, mrefs)
+            for t in want - have:
+                tid = self.nid(st, t)
+                if t != addr and tid in self.m.nodes and (src, tid) not in self.m.edges:
+                    self.m.edge(src, tid, "")
+            for t in have - want:
+                self.m.edges.pop((src, self.nid(st, t)), None)
+        return {"ok": True, "tool": hc.get("tool", "hashicorp/hcl/v2"), "files": nfiles, "errors": errors,
+                "blocks_diff": diff, "refs_fixed": fixed}
 
     def attach_downloaded(self, st, workdir, prefix, depth=0):
         """External modules whose code `terraform init` already downloaded (.terraform/modules) are read
-        like the repo's own modules, so each module call opens what it creates. Nothing is downloaded here."""
+        like the repo's own modules, so each module call opens what it creates."""
         if depth > 3:
             return
         mj = os.path.join(workdir, ".terraform", "modules", "modules.json")
@@ -4781,6 +5602,8 @@ class TerraformAnalyzer:
         for mc in st["modules"].values():
             if mc["local"] and mc["local"] not in self.stacks and depth < 4:
                 d = os.path.join(self.proot, mc["local"])
+                if not os.path.isdir(d) and getattr(self, "tf_copy", None):
+                    d = os.path.join(self.tf_copy, mc["local"])   # inside a module downloaded into the temporary copy
                 if os.path.isdir(d) and any(f.endswith(".tf") for f in os.listdir(d)):
                     self._reading_downloaded = True
                     self.parse_stack(d)
@@ -5080,12 +5903,7 @@ class TerraformAnalyzer:
             for p in st["tfvars"]:
                 r = rel(self.proot, p)
                 fname = os.path.basename(p)
-                if fname in ("terraform.tfvars", "terraform.tfvars.json") or fname.endswith(".auto.tfvars"):
-                    env = folder_env
-                else:
-                    env, _ = detect_env(r)
-                    if env == "default":
-                        env = os.path.splitext(fname)[0].replace(".tfvars", "")
+                env = tf_env_of(rel(st["dir"], p), folder_env)
                 files.append({"path": r, "env": env})
                 prefix = "backend." if fname.endswith((".hcl", ".tfbackend")) else "var."
                 text = read(p)
@@ -5104,6 +5922,14 @@ class TerraformAnalyzer:
                     if k.split(".")[1] in sens:
                         vals[k] = "***** (sensitive)"
                 raw.setdefault(env, {}).update(vals)
+            # files split by region: each "env / region" column = shared env file + the region file
+            for key in [k for k in raw if " / " in k]:
+                base = key.split(" / ")[0]
+                if base in raw and base != "default":
+                    raw[key] = dict(raw[base], **raw[key])
+                    for f in files:
+                        if f["env"] == base:
+                            f["shared"] = True
             if not raw["default"]:
                 del raw["default"]
                 files = [f for f in files if f["env"] != "default"]
@@ -5308,7 +6134,14 @@ class TerraformAnalyzer:
             if not expr:
                 continue
             found, _ = self.refs(st, expr)
-            for ref, sub in found:
+            # an ARN is usually built from lookups (data.aws_region, data.aws_caller_identity, var.*) plus the
+            # one thing that matters (module.x / aws_lambda_function.y): prefer what is actually deployed
+            def rank(r):
+                head = r[0].split(".")[0]
+                return 2 if head in ("data", "var", "local") else 0 if head == "module" or "." in r[0] else 1
+            for ref, sub in sorted(found, key=rank):
+                if rank((ref, sub)) == 2 and len(found) > 1:
+                    continue
                 return self.nid(st, ref), name
         return None, None
 
@@ -5459,6 +6292,27 @@ def flow_list(v):
     if v.startswith("[") and v.endswith("]"):
         return [x.strip().strip("\"'") for x in split_args(v[1:-1] + ")") if x.strip()]
     return [v.strip("\"'")] if v else []
+
+
+CLOUD_REGION = re.compile(r"(?<![a-z])((?:us|eu|ap|sa|ca|me|af|il|mx|cn)-(?:gov-)?(?:north|south|east|west|central|"
+                          r"northeast|southeast|northwest|southwest)-\d)(?![0-9])", re.I)
+
+
+def tf_env_of(path, folder_env="default"):
+    """Environment (and cloud region, when the files are split by region) of a variable file:
+    vars/dev_env.tfvars -> dev, env/dev/us-east-1.tfvars -> dev / us-east-1."""
+    parts = re.split(r"[\\/]", path.lower())
+    stem = re.sub(r"(\.auto)?\.tfvars(\.json)?$|\.(hcl|tfbackend)$", "", parts[-1])
+    env = None
+    for part in [stem] + parts[-2::-1]:
+        e = env_from_name(part.replace("-", "_")) or ENV_ALIASES.get(part)
+        if e:
+            env = e
+            break
+    if not env:
+        env = folder_env if stem in ("terraform", "") or folder_env != "default" else stem
+    region = CLOUD_REGION.search(path)
+    return f"{env} / {region.group(1).lower()}" if region else env
 
 
 def env_from_name(name):
@@ -6078,9 +6932,21 @@ def commands_for(kind, d, proot, analyzer=None):
                     out.append({"cmd": f"{cd} init -backend-config={b}", "runs": "", "what": explain_cmd("terraform init") + f" ({env_from_name(b) or b} state)", "source": src, "kind": "terraform"})
             else:
                 out.append({"cmd": f"{cd} init", "runs": "", "what": explain_cmd("terraform init"), "source": src, "kind": "terraform"})
-            for v in varfiles or [None]:
-                flag = f" -var-file={v}" if v else ""
-                envn = env_from_name(v) if v else env_from_name(st["rel"])
+            # group variable files the way they are used: a region file goes together with its environment's shared file
+            folder_env, _ = detect_env(st["rel"] + "/x.tf")
+            by_env = {}
+            for v in varfiles:
+                by_env.setdefault(tf_env_of(v, folder_env), []).append(v)
+            runs = []
+            for e, vs in sorted(by_env.items(), key=lambda kv: env_rank(kv[0])):
+                base = e.split(" / ")[0]
+                if " / " in e:
+                    runs.append((e, by_env.get(base, []) + vs))
+                elif not any(k.startswith(e + " / ") for k in by_env):
+                    runs.append((e, vs))
+            for envn, vs in runs or [(env_from_name(st["rel"]), [])]:
+                flag = "".join(f" -var-file={v}" for v in vs)
+                envn = None if envn == "default" else envn
                 tag = f" for {envn}" if envn else ""
                 out.append({"cmd": f"{cd} plan{flag}", "runs": "", "what": explain_cmd("terraform plan") + tag, "source": src, "kind": "terraform"})
                 out.append({"cmd": f"{cd} apply{flag}", "runs": "", "what": explain_cmd("terraform apply") + tag + " (asks for confirmation)", "source": src, "kind": "terraform"})
@@ -6382,7 +7248,8 @@ def build_environments(root, modules):
 
 
 def env_rank(e):
-    return (ENV_ORDER.index(e) if e in ENV_ORDER else 50, e)
+    base, _, region = e.partition(" / ")
+    return (ENV_ORDER.index(base) if base in ENV_ORDER else 50, base, region)
 
 
 def env_facts(families, envs):
@@ -6628,7 +7495,7 @@ def analyze(root):
         "nodes": model.nodes,
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
-        "seq": model.sequence(),
+        "seq": model.sequence(), "spring_beans": model.spring_beans,
         "tf_roles": sorted(TF_ROLES.values()) + [TF_DL_GROUP],
         "exact": {"report": EXACT["report"], "edges": sorted(a + "\t" + b for a, b in model.exact_edges)},
         "overview": model.overview(),
@@ -6659,6 +7526,13 @@ body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-seri
 header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 20px 0}
 header h1{font-size:18px;margin:0 0 2px}
 header .meta{color:var(--muted);font-size:12px}
+.gsearch{position:absolute;right:20px;top:10px;width:min(420px,45vw);z-index:20}
+.gsearch input{width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px;background:var(--bg,#fff)}
+.gs-res{display:none;position:absolute;left:0;right:0;top:38px;max-height:60vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.gs-res.on{display:block}.gs-res a{display:block;padding:7px 10px;border-bottom:1px solid var(--line);cursor:pointer;text-decoration:none;color:inherit}
+.gs-res a:hover,.gs-res a.k{background:#eff6ff}.gs-res .s{color:var(--muted);font-size:12px}.gs-res .h{padding:6px 10px;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:#f8fafc}
+@media (max-width:900px){.gsearch{position:static;width:auto;margin-bottom:6px}}
+header{position:sticky}
 nav{display:flex;gap:4px;margin-top:8px;flex-wrap:wrap}
 nav button{border:0;background:none;padding:8px 12px;font:inherit;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
 nav button.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
@@ -6714,7 +7588,7 @@ svg.focus g.sqb{opacity:.1}svg.focus g.sqb.on{opacity:1}
 .sq-lanes{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start}.sq-lanes>.sq-item{flex:1 1 220px;min-width:0}
 .sq-item details{margin-left:6px}.sq-item summary{cursor:pointer;color:var(--muted,#64748b);font-size:12px;margin:4px 0}
 .sq-b{display:inline-block;font-size:11px;padding:0 6px;border-radius:8px}.sq-b.c{background:#fef3c7;color:#92400e}.sq-b.l{background:#dcfce7;color:#166534}
-.trust{margin:10px 0;display:grid;gap:4px}.trust>div{padding:6px 10px;border-radius:8px;font-size:13px}.trust .ok,.trustline.ok{background:#ecfdf5;color:#065f46}.trust .warn,.trustline.warn{background:#fffbeb;color:#92400e}
+.trust{margin:10px 0;display:grid;gap:4px}.trust>div{padding:6px 10px;border-radius:8px;font-size:13px}.trust .ok,.trustline.ok{background:#ecfdf5;color:#065f46}.trust .warn,.trustline.warn{background:#fffbeb;color:#92400e}.trust .mid,.trustline.mid{background:#eff6ff;color:#1e3a8a}
 .trustline{padding:5px 10px;border-radius:8px;font-size:12.5px;margin:6px 0}
 path.edge.guess{stroke-dasharray:2 4;stroke:#d97706}
 .gpan{cursor:grab}.gpan.drag{cursor:grabbing;user-select:none}
@@ -6725,6 +7599,7 @@ svg.focus g.node{opacity:.16}svg.focus g.node.on{opacity:1}svg.focus path.edge{o
 .tree{padding:10px 6px;font-size:13px;min-width:max-content}.tr{padding:4px 10px;cursor:pointer;border-radius:6px;white-space:nowrap}.tr:hover{background:var(--soft)}.tr.on{background:var(--hl)}.tr i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
 g.node{cursor:pointer}g.node:hover rect.box{stroke-width:2.2}
 g.node.sel rect.box{stroke-width:3}
+g.node.mark rect.box{fill:#fef9c3;stroke:#ca8a04;stroke-width:3}
 path.edge{fill:none;stroke:var(--muted);stroke-width:1.3;opacity:.7}
 path.edge.hot{stroke:var(--accent);opacity:1;stroke-width:2}
 text.elbl{font-size:10.5px;fill:var(--muted)}
@@ -6757,6 +7632,7 @@ textarea{width:100%;min-height:60vh;font:12.5px ui-monospace,Menlo,monospace;bac
 </head>
 <body>
 <header>
+  <div class="gsearch"><input type="search" id="gs" placeholder="Find a file, class or function… (press / )" autocomplete="off"><div id="gs-res" class="gs-res"></div></div>
   <h1 id="title"></h1>
   <div class="meta" id="meta"></div>
   <nav id="tabs"></nav>
@@ -6957,7 +7833,7 @@ function drawGraph(host, nodes, edges, opts) {
   svg += badges;
   nodes.forEach((n, i) => {
     const c = kc(n.kind);
-    svg += `<g class="node${n.id === opts.selected ? " sel" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
+    svg += `<g class="node${n.id === opts.selected ? " sel" : ""}${opts.marked && opts.marked.has(n.id) ? " mark" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
       <title>${esc((n.title || n.label) + (n._copy ? " (same box, repeated next to this caller)" : ""))}</title>
       <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"${n._copy ? ' stroke-dasharray="5 3"' : n.optional ? ' stroke-dasharray="1.5 3"' : ""}${n.optional && / 0 of /.test(n.optional) ? ' opacity="0.45"' : ""}/>
       <rect width="6" height="${H}" rx="3" fill="${c}"/>
@@ -7039,16 +7915,27 @@ const isRoleGroup = g => !!g && g.members.length > 1 && (D.tf_roles || []).some(
 const EXACT_EDGES = new Set(((D.exact || {}).edges) || []);
 const EXACT_MODS = new Set((((D.exact || {}).report) || []).filter(r => r.exact).map(r => r.module));
 const CODE_KINDS = new Set(["controller", "service", "repository", "component", "client", "page", "handler", "function", "hook"]);
-// a call between two pieces of code that the compiler did not confirm, in a module the compiler read
-const isGuess = (a, b) => { const na = D.nodes[a], nb = D.nodes[b]; return !!(na && nb && EXACT_MODS.has(na.module) && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind) && !EXACT_EDGES.has(a + "\t" + b) && !/:mod:|__entry/.test(a)); };
-function trustLine(edges) {
+// a call between two pieces of code that the compiler (or parser) did not confirm. These are never drawn
+// unless the reader asks for them: every line in a diagram is one the compiler confirmed.
+let SHOW_GUESSES = false;
+const isGuess = (a, b) => { const na = D.nodes[a], nb = D.nodes[b]; return !!(na && nb && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind) && !EXACT_EDGES.has(a + "\t" + b) && a !== "__entry"); };
+function guessReason(mod) {
+  const r = (((D.exact || {}).report) || []).find(x => x.module === mod && x.ecosystem !== "Spring beans");
+  if (r && !r.exact) return r.detail;
+  return "the compiler read this project, but could not resolve these particular calls (for example Kotlin code, code generated at build time, or a file that does not compile)";
+}
+function trustLine(edges, unconfirmed) {
   const code = edges.filter(([a, b]) => { const na = D.nodes[a], nb = D.nodes[b]; return na && nb && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind); });
+  const lbl = id => (D.nodes[id] || {}).label || id;
+  if (unconfirmed.length && !SHOW_GUESSES) {
+    const mods = [...new Set(unconfirmed.map(([a]) => D.nodes[a].module))];
+    return `<div class="trustline mid">✓ Every line drawn was confirmed by the compiler. <b>${unconfirmed.length} call${unconfirmed.length === 1 ? "" : "s"} could not be confirmed, so ${unconfirmed.length === 1 ? "it is" : "they are"} not drawn:</b>
+      <span class="mono">${unconfirmed.slice(0, 6).map(([a, b]) => esc(lbl(a) + " → " + lbl(b))).join(", ")}${unconfirmed.length > 6 ? ", …" : ""}</span>.
+      Why: ${mods.map(m => esc(guessReason(m))).join(" ")}</div>`;
+  }
+  if (unconfirmed.length) return `<div class="trustline warn">⚠ Showing ${unconfirmed.length} unconfirmed call${unconfirmed.length === 1 ? "" : "s"} as dotted orange lines: they were found by reading the text, not by the compiler, and may be wrong.</div>`;
   if (!code.length) return "";
-  const mods = new Set(code.map(([a]) => D.nodes[a].module));
-  if (![...mods].some(m => EXACT_MODS.has(m))) return `<div class="trustline warn">⚠ Calls in this flow were found by reading text patterns, not by a compiler (see Overview, "How this was analyzed"). Some may be missing.</div>`;
-  const guesses = code.filter(([a, b]) => isGuess(a, b)).length;
-  return guesses ? `<div class="trustline warn">✓ ${code.length - guesses} of ${code.length} calls confirmed by the compiler. ${guesses} (dotted) were found by reading text and may be incomplete.</div>`
-    : `<div class="trustline ok">✓ Every call in this flow was confirmed by the compiler: this is exactly what the code calls.</div>`;
+  return `<div class="trustline ok">✓ Every call in this flow was confirmed by the compiler: this is exactly what the code calls.</div>`;
 }
 const sqMark = m => m ? `${m.defer ? "end" : m.step}${m.par ? "‖" : ""}${m.cond ? "?" : ""}${m.loop ? "↻" : ""}` : "";
 const sqTip = m => !m ? "" : [`Step ${m.step} in the caller's code` + (m.line ? ` (line ${m.line})` : ""),
@@ -7098,7 +7985,19 @@ function drawSeq(host, nodes, edges, roots, helperIds, onClick) {
     ${head}${rn ? box(root, null, "") : ""}${rn ? steps(root, 0, new Set([...seen, root])) : ""}</div>`;
   host.querySelectorAll(".sq-box").forEach(el => { el.onclick = ev => { ev.stopPropagation(); host.querySelectorAll(".sq-box.on").forEach(x => x.classList.remove("on")); el.classList.add("on"); onClick(byId.get(el.dataset.id)); }; });
 }
-function renderFlow(nodes, edges, roots, helperIds, onClick, opts) {
+function renderFlow(nodes0, edges0, roots, helperIds, onClick, opts) {
+  // unconfirmed calls are left out, and so is anything reachable only through them
+  const unconfirmed = edges0.filter(([a, b]) => isGuess(a, b));
+  const edges = SHOW_GUESSES ? edges0 : edges0.filter(([a, b]) => !isGuess(a, b));
+  const reachOf = es => {
+    const r = new Set(roots), out = {}, stack = [...roots];
+    es.forEach(([a, b]) => (out[a] = out[a] || []).push(b));
+    while (stack.length) { const x = stack.pop(); (out[x] || []).forEach(y => { if (!r.has(y)) { r.add(y); stack.push(y); } }); }
+    return r;
+  };
+  // drop only boxes that were reachable through an unconfirmed call and no other way
+  const full = reachOf(edges0), kept = reachOf(edges);
+  const nodes = nodes0.filter(n => kept.has(n.id) || !full.has(n.id));
   window.CUR_HELPERS = new Set(helperIds || []);
   const hidden = SHOW_HELPERS ? new Set() : new Set(helperIds);
   const ns = nodes.filter(n => !hidden.has(n.id));
@@ -7107,13 +8006,16 @@ function renderFlow(nodes, edges, roots, helperIds, onClick, opts) {
   const names = helperIds.map(h => (D.nodes[h] || {}).label).filter(Boolean);
   tools.innerHTML = `<span class="seg"><button class="btn${FLOW_VIEW === "diagram" ? " on" : ""}" data-v="diagram">Diagram</button><button class="btn${FLOW_VIEW === "tree" ? " on" : ""}" data-v="tree">Tree</button><button class="btn${FLOW_VIEW === "seq" ? " on" : ""}" data-v="seq" title="The order of the calls, and which run at the same time">Sequence</button></span>
     ${helperIds.length ? `<button class="btn" id="fl-help">${SHOW_HELPERS ? "Hide" : "Show"} ${helperIds.length} helper function${helperIds.length === 1 ? "" : "s"}</button>` : ""}
+    ${unconfirmed.length ? `<button class="btn" id="fl-guess" title="Calls found by reading the text, not confirmed by the compiler">${SHOW_GUESSES ? "Hide" : "Show"} ${unconfirmed.length} unconfirmed call${unconfirmed.length === 1 ? "" : "s"}</button>` : ""}
     <span class="muted small">${FLOW_VIEW === "diagram" ? "Numbers on the arrows are the call order (‖ same time, ? only if, ↻ loop). Click a box to highlight its path; click empty space to clear." : FLOW_VIEW === "seq" ? "The calls in the order the code makes them. Click a box to see where it is coded." : "Each line is one step; indentation shows who calls whom. Click a line to see where it is coded."}</span>`;
-  tools.querySelectorAll("[data-v]").forEach(b => { b.onclick = () => { FLOW_VIEW = b.dataset.v; renderFlow(nodes, edges, roots, helperIds, onClick, opts); }; });
-  if ($("#fl-help")) $("#fl-help").onclick = () => { SHOW_HELPERS = !SHOW_HELPERS; renderFlow(nodes, edges, roots, helperIds, onClick, opts); };
+  tools.querySelectorAll("[data-v]").forEach(b => { b.onclick = () => { FLOW_VIEW = b.dataset.v; renderFlow(nodes0, edges0, roots, helperIds, onClick, opts); }; });
+  if ($("#fl-help")) $("#fl-help").onclick = () => { SHOW_HELPERS = !SHOW_HELPERS; renderFlow(nodes0, edges0, roots, helperIds, onClick, opts); };
+  if ($("#fl-guess")) $("#fl-guess").onclick = () => { SHOW_GUESSES = !SHOW_GUESSES; REACH = null; renderFlow(nodes0, edges0, roots, helperIds, onClick, opts); };
   if (FLOW_VIEW === "tree") drawTree($("#fl-diagram"), ns, es, roots, onClick);
   else if (FLOW_VIEW === "seq") drawSeq($("#fl-diagram"), nodes, edges, roots, helperIds, onClick);
   else drawGraph($("#fl-diagram"), ns, es, Object.assign({onClick}, opts || {}));
-  if ($("#fl-trust")) $("#fl-trust").innerHTML = trustLine(es);
+  if ($("#fl-trust")) $("#fl-trust").innerHTML = trustLine(es, unconfirmed);
+  window.LAST_VIEW = {nodes: ns, edges: es};
   const note = $("#fl-hidden");
   if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They are small functions next to their caller, shared utility code (util, common, logging…) or functions called from many places, and none of them leads to a database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
   return {nodes: ns, edges: es};
@@ -7137,16 +8039,79 @@ window.copyLoc = (btn) => copy(btn.dataset.c, btn);
 const locBox = (file, line) => file ? `<div class="loc"><span class="mono" style="flex:1">${esc(file)}${line ? ":" + line : ""}</span><button class="btn" data-c="${esc(file + (line ? ":" + line : ""))}" onclick="copyLoc(this)">Copy path</button></div>` : `<div class="loc muted">Location not found in the source (library or generated code).</div>`;
 const entryLinks = list => list.length ? `<div class="links">${list.slice(0, 60).map(i => { const e = D.entries[i]; return `<a onclick="openFlow(${i})"><span class="m ${esc(e.method)}">${esc(e.method)}</span> ${esc(e.path)}</a>`; }).join("")}${list.length > 60 ? `<div class="muted small">+${list.length - 60} more</div>` : ""}</div>` : `<div class="muted small">None.</div>`;
 
+// which entry points reach a box through confirmed calls only (the same rule as the diagrams)
+let REACH = null;
+function entriesReaching(id) {
+  if (!REACH) {
+    REACH = {};
+    D.entries.forEach(e => {
+      const out = {};
+      (e.flow.edges || []).forEach(([a, b]) => { if (SHOW_GUESSES || !isGuess(a, b)) (out[a] = out[a] || []).push(b); });
+      const start = e.handler ? [e.handler] : [], seen = new Set(start);
+      while (start.length) { const x = start.pop(); (out[x] || []).forEach(y => { if (!seen.has(y)) { seen.add(y); start.push(y); } }); }
+      seen.forEach(n => (REACH[n] = REACH[n] || []).push(e.i));
+    });
+  }
+  return REACH[id] || [];
+}
+let MARKED = null;   // boxes to highlight (yellow) in flows opened from the search or a box's panel
+const markFile = f => new Set(Object.values(D.nodes).filter(n => n.file === f).map(n => n.id));
+const flowLinks = (list, id, file) => list.length ? `<div class="links">${list.slice(0, 80).map(i => { const e = D.entries[i]; return `<a onclick="MARKED=${file ? `markFile('${esc(file)}')` : `new Set(['${esc(id)}'])`};openFlow(${i})"><span class="m ${esc(e.method)}">${esc(e.method)}</span> ${esc(e.path)}</a>`; }).join("")}${list.length > 80 ? `<div class="muted small">+${list.length - 80} more</div>` : ""}</div>` : `<div class="muted small">No endpoint, route, listener or job reaches it through confirmed calls. It may be unused, or called in a way the compiler cannot see (reflection, generated code).</div>`;
+
+function showFile(file) {
+  const ns = Object.values(D.nodes).filter(n => n.file === file).sort((a, b) => (a.line || 0) - (b.line || 0));
+  const all = new Set(); ns.forEach(n => entriesReaching(n.id).forEach(i => all.add(i)));
+  openDrawer(`<div class="small muted">File</div><h2 style="margin:4px 0 6px;word-break:break-all">${esc(file)}</h2>
+    <p class="small">If you change this file, these are the flows that pass through it (${all.size}):</p>${flowLinks([...all], "", file)}
+    <h3>What is in it (${ns.length})</h3><div class="links">${ns.map(n => `<a onclick="showNode('${esc(n.id)}')">${esc(n.label)} <span class="muted small">line ${n.line || "?"} · in ${entriesReaching(n.id).length} flow(s)</span></a>`).join("")}</div>`);
+}
+window.showFile = showFile;
+window.markFile = markFile;
+
+function setupSearch() {
+  const inp = $("#gs"), res = $("#gs-res");
+  if (!inp) return;
+  const nodes = Object.values(D.nodes).filter(n => n.file || n.symbol);
+  const files = [...new Set(nodes.map(n => n.file).filter(Boolean))];
+  let items = [], k = -1;
+  const run = () => {
+    const q = inp.value.trim().toLowerCase();
+    if (q.length < 2) { res.classList.remove("on"); return; }
+    const terms = q.split(/\s+/);
+    const hit = t => terms.every(x => t.includes(x));
+    const fs = files.filter(f => hit(f.toLowerCase())).slice(0, 8);
+    const ns = nodes.filter(n => hit(((n.symbol || "") + " " + n.label + " " + (n.file || "")).toLowerCase()))
+      .map(n => [n, entriesReaching(n.id).length]).sort((a, b) => b[1] - a[1] || a[0].label.length - b[0].label.length).slice(0, 25);
+    items = [];
+    let html = "";
+    if (fs.length) { html += `<div class="h">Files</div>`; fs.forEach(f => { items.push(() => showFile(f)); html += `<a data-k="${items.length - 1}">${esc(f)}</a>`; }); }
+    if (ns.length) { html += `<div class="h">Classes and functions</div>`; ns.forEach(([n, c]) => { items.push(() => showNode(n.id)); html += `<a data-k="${items.length - 1}"><b>${esc(n.label)}</b><div class="s">${esc(loc(n) || (KIND[n.kind] || KIND.component).t)} · in ${c} flow${c === 1 ? "" : "s"}</div></a>`; }); }
+    res.innerHTML = html || `<div class="h">Nothing found</div>`;
+    res.classList.add("on"); k = -1;
+    res.querySelectorAll("[data-k]").forEach(a => { a.onmousedown = ev => { ev.preventDefault(); items[+a.dataset.k](); res.classList.remove("on"); }; });
+  };
+  inp.oninput = run;
+  inp.onfocus = run;
+  inp.onblur = () => setTimeout(() => res.classList.remove("on"), 150);
+  inp.onkeydown = ev => {
+    const as = [...res.querySelectorAll("[data-k]")];
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") { ev.preventDefault(); k = Math.max(0, Math.min(as.length - 1, k + (ev.key === "ArrowDown" ? 1 : -1))); as.forEach((a, j) => a.classList.toggle("k", j === k)); }
+    else if (ev.key === "Enter" && as.length) { items[+as[Math.max(k, 0)].dataset.k](); res.classList.remove("on"); inp.blur(); }
+    else if (ev.key === "Escape") { res.classList.remove("on"); inp.blur(); }
+  };
+  document.addEventListener("keydown", ev => { if (ev.key === "/" && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { ev.preventDefault(); inp.focus(); } });
+}
+
 function showNode(id) {
   const n = D.nodes[id];
   if (!n) return;
   const H = ($("#t-flows") && $("#t-flows").offsetParent && window.CUR_HELPERS) || new Set();
   const hiddenNow = b => H.has(b) && !SHOW_HELPERS;
-  const outs = OUT[id] || [];
+  const outs = (OUT[id] || []).filter(([b]) => SHOW_GUESSES || !isGuess(id, b));
   const nHidden = outs.filter(([b]) => hiddenNow(b)).length;
   const calls = outs.map(([b, l]) => `<a onclick="showNode('${esc(b)}')">${esc(D.nodes[b].label)}${l ? ` <span class="tag">${esc(l)}</span>` : ""}${H.has(b) ? ` <span class="tag" title="Small helper or shared utility: hidden in the diagram unless you click Show helper functions">helper${hiddenNow(b) ? ", hidden" : ""}</span>` : ""}</a>`).join("")
     + (nHidden ? `<div class="muted small">${outs.length - nHidden} shown in the diagram, ${nHidden} hidden as helpers.</div>` : "");
-  const callers = (IN[id] || []).map(([a]) => `<a onclick="showNode('${esc(a)}')">${esc(D.nodes[a].label)}</a>`).join("");
+  const callers = (IN[id] || []).filter(([a]) => SHOW_GUESSES || !isGuess(a, id)).map(([a]) => `<a onclick="showNode('${esc(a)}')">${esc(D.nodes[a].label)}</a>`).join("");
   const g = GROUP_OF[id];
   openDrawer(`
     <div class="small muted">${esc((KIND[n.kind] || KIND.component).t)}${n.module ? " · module " + esc(n.module) : ""}</div>
@@ -7157,7 +8122,8 @@ function showNode(id) {
     ${n.snippet ? `<h3>Code preview</h3><pre>${esc(n.snippet)}</pre>` : ""}
     <h3>${n.kind === "stack" || n.kind === "module" || /^tf/.test(n.id.split(":")[1] || "") ? "Uses (references)" : "Calls"}</h3><div class="links">${calls || '<span class="muted small">Nothing traced from here.</span>'}</div>
     <h3>${/:tf:/.test(n.id) ? "Used by" : "Called by"}</h3><div class="links">${callers || '<span class="muted small">Entry point or not traced.</span>'}</div>
-    <h3>Endpoints and routes that reach it</h3>${entryLinks(ENTRIES_BY_NODE[id] || [])}
+    <h3>Endpoints and routes that reach it</h3><p class="muted small" style="margin:0 0 4px">If you change this, these are the flows to check. Opening one highlights this box.</p>${flowLinks(entriesReaching(id), id)}
+    ${n.file ? `<p><a class="small" onclick="showFile('${esc(n.file)}')">Everything in ${esc(base(n.file))} and the flows it is in →</a></p>` : ""}
     ${g ? `<h3>Part of</h3><div class="links"><a onclick="openGroup('${esc(g)}')">${esc(GROUP[g].label)} — show its combined flow</a></div>` : ""}`);
 }
 window.showNode = showNode;
@@ -7187,6 +8153,7 @@ function openParts(gid) {
   const mem = new Set(g.members);
   const outside = new Set(), edges = [];
   (D.edges || []).forEach(([a, b, l]) => {
+    if (isGuess(a, b)) return;   // only confirmed calls
     if (mem.has(a) && mem.has(b)) edges.push([a, b, l]);
     else if (mem.has(a) && D.nodes[b]) { outside.add(b); edges.push([a, b, l]); }
     else if (mem.has(b) && D.nodes[a] && !/:tf:stack:/.test(a)) { outside.add(a); edges.push([a, b, l]); }
@@ -7222,8 +8189,8 @@ function renderOverview() {
       <table><thead><tr><th>Command</th><th style="min-width:260px">What it does</th><th style="min-width:280px">Runs</th><th>Defined in</th></tr></thead><tbody>
       ${m.commands.map(c => `<tr><td class="mono small" style="white-space:nowrap">${esc(c.cmd)}</td><td class="small">${esc(c.what)}</td><td class="v">${esc(c.runs || "–")}</td><td class="mono small" style="white-space:nowrap">${esc(c.source)}</td></tr>`).join("")}</tbody></table></div></details>`).join("");
   const rep = (D.exact || {}).report || [];
-  const trust = rep.length ? `<div class="trust">${rep.map(r => `<div class="${r.exact ? "ok" : "warn"}"><b>${r.exact ? "✓ Exact" : "⚠ Patterns only"}</b>${MULTI ? " · " + esc(r.module) : ""} · ${esc(r.ecosystem)}: ${esc(r.detail)}</div>`).join("")}
-    <div class="muted small">Exact means the ecosystem's own compiler or parser read the code, the same way the build does, so the calls and routes shown are the ones in the code. Patterns only means projmap read the text; dotted lines in a flow are guesses that may be incomplete.</div></div>` : "";
+  const trust = rep.length ? `<div class="trust">${rep.map(r => `<div class="${r.level === "checked" ? "mid" : r.exact ? "ok" : "warn"}"><b>${esc(r.label || ({exact: "✓ Exact", checked: "◆ Checked (projmap reader)"})[r.level || (r.exact ? "exact" : "")] || "⚠ Patterns only")}</b>${MULTI ? " · " + esc(r.module) : ""} · ${esc(r.ecosystem)}: ${esc(r.detail)}</div>`).join("")}
+    <div class="muted small">Exact means the ecosystem's own compiler or parser read the code, the same way the build does, so the calls and routes shown are the ones in the code. Checked means projmap's own reader read every file and passed its self-check, but the official tool could not be used here; the line says why. Patterns only means the compiler could not run, so calls between pieces of code are not drawn in the flows; each flow says which ones it left out and why.</div></div>` : "";
   el.innerHTML = `<div class="grid">${mods}</div>${trust}${cmds}
     ${(D.pipelines || []).map(p => `<div class="note">Pipeline <span class="mono">${esc(p.files[0])}</span>: ${p.stages.length} stages (${esc(p.stages.map(x => x.name).join(" › "))}), ${p.jobs.length} jobs in this repo${p.includes.some(i => i.type !== "local") ? ", more from " + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) : ""}. <a onclick="show('pipeline')" style="color:var(--accent);cursor:pointer">Open the Pipeline tab</a></div>`).join("")}
     ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
@@ -7326,6 +8293,7 @@ function drill(i) { TRAIL.push(FLOW_STATE.entry); openFlow(i, true); }
 window.drill = drill;
 function openFlow(i, keepTrail) {
   if (!keepTrail) TRAIL = [];
+  const mk = MARKED; MARKED = null;   // highlight only in the flow opened from the search
   const e = D.entries[i];
   FLOW_STATE = {entry: i, group: handlerGroup(e)};
   show("flows"); closeDrawer();
@@ -7347,13 +8315,13 @@ function openFlow(i, keepTrail) {
     const sub = ENTRY_OF_HANDLER[n.id];
     if (sub !== undefined && sub !== i) return drill(sub);
     showNode(n.id);
-  }, {selected: synth ? null : e.handler});
+  }, {selected: synth ? null : e.handler, marked: mk});
   if (!synth) $("#fl-info").dataset.tf = "1";
-  $("#fl-info").innerHTML = legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
+  $("#fl-info").innerHTML = (mk && mk.size ? `<div class="note small"><b style="background:#fef9c3;padding:0 4px">Yellow</b> boxes are what you searched for: the part you plan to change.</div>` : "") + legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
       e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
   $("#fl-mm").onclick = ev => { const v = currentFlow(); copy(mermaid(v.nodes, v.edges), ev.target); };
   $("#fl-tx").onclick = ev => { const v = currentFlow(); copy(entryLabel(e) + "\n" + v.edges.map(([a, b, l]) => `  ${v.nodes.find(n => n.id === a).label} -> ${v.nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}${SQ(a, b) ? " (step " + sqMark(SQ(a, b)) + ")" : ""}`).join("\n"), ev.target); };
-  window.currentFlow = () => { const hidden = SHOW_HELPERS ? new Set() : new Set(e.flow.helpers || []); return {nodes: nodes.filter(n => !hidden.has(n.id)), edges: edges.filter(([a, b]) => !hidden.has(a) && !hidden.has(b))}; };
+  window.currentFlow = () => window.LAST_VIEW || {nodes, edges};
 }
 window.openFlow = openFlow;
 function showEntry(i) {
@@ -7412,12 +8380,31 @@ function mermaid(nodes, edges) {
 const ENV_ORDER = ["default", "local", "dev", "review", "int", "test", "qa", "sit", "uat", "stage", "preprod", "perf", "sandbox", "prod"];
 const envRank = e => { const i = ENV_ORDER.indexOf(e); return i < 0 ? 50 : i; };
 // where each environment name was found, so an empty table never leaves the reader guessing
+function springBeans() {
+  const SB = D.spring_beans || {};
+  const mods = Object.entries(SB);
+  if (!mods.length) return "";
+  return `<h2>Spring beans by profile</h2><p class="muted small" style="margin:0 0 6px">From Spring itself: its build-time processor prepared the application for each profile and evaluated every @Conditional and @Profile, without starting it or connecting to anything. Only this project's own classes are listed; beans that exist in every profile are folded.</p>` +
+    mods.map(([mod, x]) => {
+      const vary = x.beans.filter(b => b.profiles.length < x.profiles.length), same = x.beans.filter(b => b.profiles.length === x.profiles.length);
+      const row = b => `<tr><td class="mono small">${esc(b.type)}${b.primary ? '<span class="tag">@Primary</span>' : ""}</td><td class="mono small">${esc(b.names.join(", "))}</td>${x.profiles.map(p => `<td>${b.profiles.includes(p) ? "✓" : '<span class="muted">—</span>'}</td>`).join("")}</tr>`;
+      const head = `<thead><tr><th>Class</th><th>Bean name</th>${x.profiles.map(p => `<th>${esc(p)}</th>`).join("")}</tr></thead>`;
+      return `<div class="card">${mods.length > 1 ? `<h3 style="margin-top:0">${esc(mod)}</h3>` : ""}
+        ${vary.length ? `<table>${head}<tbody>${vary.map(row).join("")}</tbody></table>` : `<p class="small" style="margin:0">Every one of this project's ${same.length} beans exists in all profiles checked.</p>`}
+        ${vary.length && same.length ? `<details><summary class="small">${same.length} beans that exist in every profile</summary><table>${head}<tbody>${same.map(row).join("")}</tbody></table></details>` : ""}
+        ${(x.never || []).length ? `<p class="small"><b>Never created</b> (annotated as a bean, but Spring turns it off in every profile checked, so no flow reaches it): <span class="mono">${x.never.map(esc).join(", ")}</span></p>` : ""}
+        ${Object.keys(x.errors || {}).length ? `<p class="muted small">Not processed: ${Object.entries(x.errors).map(([p, e]) => `<b>${esc(p)}</b> (${esc(e)})`).join("; ")}</p>` : ""}</div>`;
+    }).join("");
+}
 function envSources(E, PIPE) {
   const src = {};
   const add = (env, where) => { (src[env] = src[env] || new Set()).add(where); };
   const maps = {};   // env -> file -> number of places (maps keyed by environment, tfvars...)
   const addMap = (env, file, what) => { const m = maps[env] = maps[env] || {}; const k = file.replace(/:\d+$/, ""); m[k] = m[k] || {n: 0, what}; m[k].n++; };
-  E.families.forEach(F => F.files.forEach(f => F.envs.includes(f.env) ? add(f.env, f.path) : F.envs.forEach(env => addMap(env, f.path, f.env))));
+  E.families.forEach(F => F.files.forEach(f => {
+    F.envs.includes(f.env) ? add(f.env, f.path) : F.envs.forEach(env => addMap(env, f.path, f.env));
+    if (f.shared) F.envs.filter(e => e.startsWith(f.env + " / ")).forEach(e => add(e, f.path + " (shared by every region of " + f.env + ")"));
+  }));
   Object.entries(maps).forEach(([env, files]) => Object.entries(files).forEach(([file, x]) => add(env, x.n > 1 ? `${file} (${x.n} ${x.what}s)` : `${file} (${x.what})`)));
   E.ci.forEach(c => add(c.env, ".gitlab-ci.yml job " + c.job));
   PIPE.forEach(p => Object.keys(p.envs).forEach(env => add(env, p.files[0] + " (stage or job names)")));
@@ -7467,6 +8454,7 @@ function renderEnvs() {
     <h2>Key values by environment</h2><p class="muted small" style="margin:0 0 6px">URLs, hosts, context paths, ports and topics found in the configuration.</p>
     <div class="card" style="padding:0;overflow:auto">${factRows.length ? `<table><thead><tr><th>Module</th><th>Key</th>${envs.map(e => `<th>${esc(e)}</th>`).join("")}</tr></thead><tbody>
       ${factRows.map(r => `<tr><td class="small">${esc(r.module)}</td><td class="mono small">${esc(r.key)}<span class="tag">${esc(r.tag)}</span></td>${envs.map(e => cell(r.vals[e])).join("")}</tr>`).join("")}</tbody></table>` : `<div class="empty">No URLs or hosts found.</div>`}</div>
+    ${springBeans()}
     <h2>Environment variables the project needs</h2><div class="card">
       ${(E.tf_required || []).length ? `<h3 style="margin-top:0">Terraform inputs with no default</h3><p class="muted small" style="margin:0 0 6px">These must be given a value. When no .tfvars file sets one, it usually comes from a CI variable named TF_VAR_&lt;name&gt; or a -var flag.</p>
         <p class="muted small" style="margin:0 0 6px">Where a value wins, from lowest to highest: the variable's default, <span class="mono">TF_VAR_&lt;name&gt;</span> environment variables (how GitLab CI usually passes them), <span class="mono">terraform.tfvars</span>, <span class="mono">*.auto.tfvars</span>, then <span class="mono">-var-file</span> / <span class="mono">-var</span> on the command line. Files in sub-folders only count when passed with <span class="mono">-var-file</span>.</p>
@@ -7588,7 +8576,7 @@ function renderPrompt() {
   $("#pr-copy").onclick = ev => copy(D.prompt, ev.target);
 }
 
-renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderPipeline(); renderDeps(); renderPrompt();
+setupSearch(); renderOverview(); renderEndpoints(); renderFlowsShell(); renderEnvs(); renderPipeline(); renderDeps(); renderPrompt();
 const h = location.hash.slice(1);
 if (h.startsWith("flows:g:")) openGroup(decodeURIComponent(h.slice(8)));
 else if (h.startsWith("flows:p:")) openParts(decodeURIComponent(h.slice(8)));
@@ -7613,6 +8601,12 @@ def render_html(data):
 
 def main():
     global USE_COLOR
+    # a redirected or piped console on Windows is cp1252: print symbols it lacks as ? instead of crashing
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.setrecursionlimit(20000)
     ap = argparse.ArgumentParser(description="Map a Spring Boot / React / Go project into one offline HTML page.")
     ap.add_argument("project", nargs="?", default=".", help="project folder (default: current folder)")
