@@ -21,3 +21,6 @@ Thumbs.db
 .gradle/
 build/
 target/
+
+# Modules and providers downloaded by terraform init
+.terraform/
