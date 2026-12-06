@@ -1,5 +1,20 @@
 package com.acme.orders.service;
 
+import com.acme.orders.client.InventoryClient;
+import com.acme.orders.client.PricingClient;
+import com.acme.orders.messaging.OrderEventPublisher;
+import com.acme.orders.model.CreateOrderRequest;
+import com.acme.orders.model.Discount;
+import com.acme.orders.model.Order;
+import com.acme.orders.model.OrderDto;
+import com.acme.orders.repository.OrderRepository;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
 @Service
 @RequiredArgsConstructor
 public class OrderServiceImpl implements OrderService {
@@ -23,7 +38,10 @@ public class OrderServiceImpl implements OrderService {
     @Transactional
     public OrderDto create(CreateOrderRequest request) {
         validateStock(request);
-        pricingClient.priceFor(request.items().get(0).sku());
+        // price and discount are looked up at the same time
+        CompletableFuture<BigDecimal> price = CompletableFuture.supplyAsync(() -> pricingClient.priceFor(request.items().get(0).sku()));
+        CompletableFuture<Discount> discount = CompletableFuture.supplyAsync(() -> pricingClient.discountFor(request.customerId()));
+        CompletableFuture.allOf(price, discount).join();
         Order saved = orderRepository.save(new Order(request));
         eventPublisher.publishCreated(saved);
         return toDto(saved);

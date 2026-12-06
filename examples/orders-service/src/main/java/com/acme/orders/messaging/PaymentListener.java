@@ -1,4 +1,11 @@
 package com.acme.orders.messaging;
+
+import com.acme.orders.service.OrderService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
 @Component
 @RequiredArgsConstructor
 public class PaymentListener {

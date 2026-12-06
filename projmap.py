@@ -7694,7 +7694,9 @@ section{display:none}section.on{display:block}
 h2{font-size:16px;margin:22px 0 8px}h2:first-child{margin-top:0}
 h3{font-size:14px;margin:16px 0 6px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+.card.wide{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:6px 28px;align-items:start}.card.wide>.c-left,.card.wide>.c-right{min-width:0}
+@media (max-width:1000px){.card.wide{display:block}}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .chip{font-size:12px;padding:2px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--line)}
 .muted{color:var(--muted)}.small{font-size:12px}
@@ -7713,6 +7715,8 @@ input[type=search]{min-width:260px}
 .btn:hover{border-color:var(--accent)}
 .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
 .split{display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:start}.split>div{min-width:0}
+.split.nolist{grid-template-columns:minmax(0,1fr)}.split.nolist>.fl-side{display:none}
+.listbtn{float:right;margin-left:8px}
 .list{max-height:calc(100vh - 210px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .list .grp{padding:8px 10px 4px;font-weight:600;font-size:12px;color:var(--muted);border-top:1px solid var(--line);cursor:pointer}
 .list .grp:hover{color:var(--accent)}
@@ -7758,7 +7762,7 @@ g.node.mark rect.box{fill:#fef9c3;stroke:#ca8a04;stroke-width:3}
 path.edge{fill:none;stroke:var(--muted);stroke-width:1.3;opacity:.7}
 path.edge.hot{stroke:var(--accent);opacity:1;stroke-width:2}
 text.elbl{font-size:10.5px;fill:var(--muted)}
-aside{position:fixed;top:0;right:0;width:min(520px,100vw);height:100vh;background:var(--panel);border-left:1px solid var(--line);box-shadow:-8px 0 24px rgba(0,0,0,.12);transform:translateX(105%);transition:transform .18s;z-index:10;overflow:auto;padding:16px 18px 40px}
+aside{position:fixed;top:0;right:0;width:min(520px,100vw);height:100vh;background:var(--panel);border-left:1px solid var(--line);box-shadow:-8px 0 24px rgba(0,0,0,.12);transform:translateX(105%);transition:transform .18s;z-index:1100;overflow:auto;padding:16px 18px 40px}
 aside.on{transform:none}
 aside .x{position:absolute;top:10px;right:12px}
 aside pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;font-size:12px;line-height:1.4;max-height:360px}
@@ -8146,6 +8150,7 @@ function drawSeq(host, nodes, edges, roots, helperIds, onClick) {
   host.querySelectorAll(".sq-box").forEach(el => { el.onclick = ev => { ev.stopPropagation(); host.querySelectorAll(".sq-box.on").forEach(x => x.classList.remove("on")); el.classList.add("on"); onClick(byId.get(el.dataset.id)); }; });
 }
 function renderFlow(nodes0, edges0, roots, helperIds, onClick, opts) {
+  window.RERENDER = () => renderFlow(nodes0, edges0, roots, helperIds, onClick, opts);
   // unconfirmed calls are left out, and so is anything reachable only through them
   const unconfirmed = edges0.filter(([a, b]) => isGuess(a, b));
   const edges = SHOW_GUESSES ? edges0 : edges0.filter(([a, b]) => !isGuess(a, b));
@@ -8333,14 +8338,14 @@ function renderOverview() {
     const CN = {REST: "endpoints", ROUTE: "routes", "STEP FUNCTION": "step function flows", STACK: "root stacks", MODULE: "modules", "API GATEWAY": "API gateway routes", "LB RULE": "load balancer rules", KAFKA: "Kafka listeners", SCHEDULED: "scheduled jobs"};
     const counts = Object.entries(m.counts || {}).map(([k, v]) => `<span class="chip">${v} ${esc(CN[k] || k.toLowerCase())}</span>`).join("");
     const facts = Object.entries(m.facts || {}).filter(([k, v]) => v).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
-    return `<div class="card"><div class="small muted">${esc(m.kind_label)} · ${esc(m.rel === "." ? "project root" : m.rel)}</div>
+    return `<div class="card${D.modules.length === 1 ? " wide" : ""}"><div class="c-left"><div class="small muted">${esc(m.kind_label)} · ${esc(m.rel === "." ? "project root" : m.rel)}</div>
       <h2 style="margin:4px 0">${esc(m.name)}</h2>
       ${m.description ? `<p style="margin:6px 0">${esc(m.description)}</p>` : ""}
       ${m.readme ? `<p class="muted" style="margin:6px 0">${esc(m.readme)}</p>` : ""}
       ${!m.description && !m.readme ? `<p class="muted small">No description or README found. Use the Copilot prompt tab for a summary.</p>` : ""}
       <div class="chips">${(m.stack || []).map(s => `<span class="chip">${esc(s)}</span>`).join("")}</div>
-      <div class="chips">${counts}</div>
-      ${facts ? `<div class="kv" style="margin-top:8px">${facts}</div>` : ""}
+      <div class="chips">${counts}</div></div>
+      <div class="c-right">${facts ? `<div class="kv" style="margin-top:8px">${facts}</div>` : ""}</div>
 </div>`;
   }).join("");
   const envs = D.env.order.filter(e => e !== "default");
@@ -8432,10 +8437,19 @@ function renderEndpoints() {
 // ---------- flows ----------
 let FLOW_STATE = {};
 function renderFlowsShell() {
-  $("#t-flows").innerHTML = `<div class="split">
-    <div><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
-    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div id="fl-trust"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
+  let hideList = false; try { hideList = localStorage.getItem("projmap.hideList") === "1"; } catch (e) {}
+  $("#t-flows").innerHTML = `<div class="split${hideList ? " nolist" : ""}" id="fl-split">
+    <div class="fl-side"><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
+    <div><button class="btn small listbtn" id="fl-listbtn"></button><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div id="fl-trust"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
   $("#fl-q").oninput = renderFlowList;
+  const lb = $("#fl-listbtn"), sp = $("#fl-split");
+  const setLbl = () => { lb.textContent = sp.classList.contains("nolist") ? "☰ Show list" : "◀ Hide list"; lb.title = sp.classList.contains("nolist") ? "Show the list of endpoints and routes" : "Hide the list so the diagram uses the whole width"; };
+  setLbl();
+  lb.onclick = () => {
+    sp.classList.toggle("nolist"); setLbl();
+    try { localStorage.setItem("projmap.hideList", sp.classList.contains("nolist") ? "1" : "0"); } catch (e) {}
+    if (window.RERENDER) window.RERENDER();   // redraw so the diagram uses the new width
+  };
   renderFlowList();
 }
 function renderFlowList() {

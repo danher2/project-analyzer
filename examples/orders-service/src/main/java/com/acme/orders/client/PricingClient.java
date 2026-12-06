@@ -1,5 +1,11 @@
 package com.acme.orders.client;
 
+import com.acme.orders.model.Discount;
+import java.math.BigDecimal;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestTemplate;
+
 @Component
 public class PricingClient {
     private final RestTemplate restTemplate;

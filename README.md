@@ -188,7 +188,7 @@ Run with `--no-exact` to read text patterns only.
   step, with its file and line). The tree is often easier for deep flows.
 - **Helper functions are hidden by default:** functions that lead to nothing important (no other
   service, database, API or queue) are folded away and listed under the flow. That covers small
-  functions next to their caller (`toDto()`), shared utility code (packages,
+  functions next to their caller (`roundFloat()`, `toDto()`), shared utility code (packages,
   modules or classes named util, helpers, common, logging…) and functions called from many places.
   "Show helper functions" brings them back.
   In the side panel, the Calls list still shows every call and tags the hidden ones
@@ -285,8 +285,8 @@ settings (webpack, vite and similar), Makefiles, Gradle `bootRun` settings and M
 ## Examples
 
 `examples/` holds small sample projects used to test the tool: a Spring Boot service, two React
-apps (`replay-console` has a pipeline that uses a CI/CD component), two Go services (gin, and chi
-with gorilla/mux and `net/http`) and a Terraform repo. All names and values in them are made up.
+apps (`replay-console` has a pipeline that uses a CI/CD component), two Go services (gin with a
+helper-heavy `/summary` flow, and chi with gorilla/mux and `net/http`) and a Terraform repo. All names and values in them are made up.
 Passwords and tokens are obviously fake and are there to check that the report hides them.
 
 Run all of them at once to check a change:

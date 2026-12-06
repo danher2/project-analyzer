@@ -1,0 +1,38 @@
+{
+  "Comment": "Validate an order, charge it, then save the status and notify the customer at the same time",
+  "StartAt": "Validate",
+  "States": {
+    "Validate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "${validate_arn}", "Payload.$": "$" },
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "Rejected" }],
+      "Next": "IsValid"
+    },
+    "IsValid": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.valid", "BooleanEquals": true, "Next": "Charge" }],
+      "Default": "Rejected"
+    },
+    "Charge": {
+      "Type": "Task",
+      "Resource": "${charge_arn}",
+      "Retry": [{ "ErrorEquals": ["States.TaskFailed"], "MaxAttempts": 3 }],
+      "Next": "Finish"
+    },
+    "Finish": {
+      "Type": "Parallel",
+      "Branches": [
+        { "StartAt": "SaveStatus", "States": { "SaveStatus": {
+          "Type": "Task", "Resource": "arn:aws:states:::dynamodb:putItem",
+          "Parameters": { "TableName": "${table_name}" }, "End": true } } },
+        { "StartAt": "Notify", "States": { "Notify": {
+          "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
+          "Parameters": { "FunctionName": "${notify_arn}" }, "End": true } } }
+      ],
+      "Next": "Done"
+    },
+    "Rejected": { "Type": "Fail" },
+    "Done": { "Type": "Succeed" }
+  }
+}

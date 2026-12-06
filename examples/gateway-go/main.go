@@ -1,5 +1,12 @@
 package main
 
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/mux"
+)
+
 func main() {
 	r := chi.NewRouter()
 	r.Get("/", index)
@@ -25,10 +32,13 @@ func legacyRouter() http.Handler {
 	return m
 }
 
-func index(w http.ResponseWriter, r *http.Request)       {}
-func listUsers(w http.ResponseWriter, r *http.Request)   { resp, _ := http.Get("https://users.acme.internal/v1/users"); _ = resp }
-func getUser(w http.ResponseWriter, r *http.Request)     {}
-func deleteUser(w http.ResponseWriter, r *http.Request)  {}
-func getItem(w http.ResponseWriter, r *http.Request)     {}
-func ping(w http.ResponseWriter, r *http.Request)        {}
+func index(w http.ResponseWriter, r *http.Request) {}
+func listUsers(w http.ResponseWriter, r *http.Request) {
+	resp, _ := http.Get("https://users.acme.internal/v1/users")
+	_ = resp
+}
+func getUser(w http.ResponseWriter, r *http.Request)      {}
+func deleteUser(w http.ResponseWriter, r *http.Request)   {}
+func getItem(w http.ResponseWriter, r *http.Request)      {}
+func ping(w http.ResponseWriter, r *http.Request)         {}
 func legacyOrders(w http.ResponseWriter, r *http.Request) {}

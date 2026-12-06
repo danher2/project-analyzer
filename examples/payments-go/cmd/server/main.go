@@ -1,8 +1,8 @@
 package main
 
 import (
-	"github.com/gin-gonic/gin"
 	"github.acme.internal/payments-go/internal/handler"
+	"github.com/gin-gonic/gin"
 )
 
 func main() {
@@ -13,6 +13,7 @@ func main() {
 	h := handler.New(nil)
 	v1.POST("/payments", h.CreatePayment)
 	v1.GET("/payments/:id", h.GetPayment)
+	v1.GET("/customers/:id/summary", h.Summary)
 	h.RegisterAdmin(v1.Group("/admin"))
 	r.Run(":8090")
 }

@@ -1,6 +1,15 @@
 package notify
 
-type OrdersNotifier struct{ baseURL string; client *http.Client }
+import (
+	"context"
+	"fmt"
+	"net/http"
+)
+
+type OrdersNotifier struct {
+	baseURL string
+	client  *http.Client
+}
 
 func (n *OrdersNotifier) PaymentSettled(ctx context.Context, orderID string) error {
 	return n.post(ctx, "/api/v1/orders/"+orderID+"/paid")
