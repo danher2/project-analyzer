@@ -36,7 +36,7 @@ import re
 import sys
 import webbrowser
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 IGNORE_DIRS = {
     "node_modules", ".git", ".svn", ".hg", "build", "target", "dist", "out", ".gradle", ".idea",
@@ -2475,9 +2475,30 @@ def tf_cli(root, stacks, have_init):
             res[st] = {"init": False, "error": f"could not copy the project to a temporary folder ({e})"}
         return None, res
     say(f"Running terraform init -backend=false in a temporary copy ({len(todo)} stack(s); no state, no cloud account)...")
+    user_plugins = [os.path.join(os.environ.get("APPDATA", ""), "terraform.d", "plugins") if os.name == "nt" else "",
+                    os.path.join(os.path.expanduser("~"), ".terraform.d", "plugins")]
     for st in todo:
         d = os.path.join(copy, st) if st != "." else copy
-        r = tfrun(["init", "-backend=false", "-input=false", "-no-color"], d, 900)
+        orig = os.path.join(root, st) if st != "." else root
+        # reuse what `terraform init` already downloaded on this machine: the providers (used in place with
+        # -plugin-dir, so nothing is fetched from a registry) and the modules (copied, then -get=false)
+        attempts, base_args = [], ["init", "-backend=false", "-input=false", "-no-color"]
+        omods = os.path.join(orig, ".terraform", "modules")
+        if os.path.isfile(os.path.join(omods, "modules.json")):
+            try:
+                shutil.copytree(omods, os.path.join(d, ".terraform", "modules"), symlinks=True)
+                base_args.append("-get=false")
+            except (OSError, shutil.Error):
+                pass
+        oprov = os.path.join(orig, ".terraform", "providers")
+        if os.path.isdir(oprov):
+            attempts.append(base_args + ["-plugin-dir=" + os.path.abspath(oprov)])
+        attempts.append(base_args)
+        attempts += [base_args + ["-plugin-dir=" + x] for x in user_plugins if x and os.path.isdir(x)]
+        for args in attempts:
+            r = tfrun(args, d, 900)
+            if r.returncode == 0:
+                break
         if r.returncode != 0:
             lines = [x.strip() for x in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if x.strip()]
             err = next((x for x in lines if x.startswith("Error:")), lines[-1] if lines else f"exit {r.returncode}")
@@ -2502,8 +2523,9 @@ def terraform_report(module, n_stacks, n_roots, check, hcl, cli, tf_installed):
         parts.append(f"projmap's own HCL reader read {n_stacks} folder(s)" + (f"; self-check: {check}" if check else "")
                      + (f". HashiCorp's parser was not used: {hcl.get('why')}" if hcl.get("why") else ""))
     good = [s for s, r in cli.items() if r.get("init") and r.get("valid")]
-    bad = [f"{s}: " + "; ".join(r.get("errors", [])[:2]) for s, r in cli.items() if r.get("init") and not r.get("valid")]
-    noinit = [f"{s}: {r.get('error', '')}" for s, r in cli.items() if not r.get("init")]
+    bad = [f"{'the root folder' if s in ('.', '') else s}: " + "; ".join(r.get("errors", [])[:2]) for s, r in cli.items() if r.get("init") and not r.get("valid")]
+    nice = lambda s: "the root folder" if s in (".", "") else s
+    noinit = [f"{nice(s)}: {r.get('error', '').rstrip('.')}" for s, r in cli.items() if not r.get("init")]
     if cli:
         parts.append(f"terraform validate passed in {len(good)} of {len(cli)} stack(s)"
                      + (" (" + "; ".join(sorted({r['where'] for r in cli.values() if r.get('where')})) + ")" if good else ""))
@@ -2511,7 +2533,8 @@ def terraform_report(module, n_stacks, n_roots, check, hcl, cli, tf_installed):
             parts.append("Terraform reports problems: " + " | ".join(bad[:3]))
         if noinit:
             parts.append("terraform init could not prepare " + " | ".join(noinit[:3])
-                         + ". Usually the provider registry or a private module source cannot be reached from here")
+                         + ". It reused the providers and modules already in your .terraform folder where there were any; "
+                         "otherwise it needs to reach the provider registry or the mirror in your Terraform CLI configuration")
     elif not tf_installed:
         parts.append("terraform validate was not run: Terraform is not installed here" +
                      ("" if EXACT["enabled"] else " or --no-exact was used"))
@@ -2538,6 +2561,7 @@ class Model:
         self.exact_calls = {}   # caller node -> [{to, line, col, eline, ecol, par, cond, loop, defer}] from a compiler
         self.exact_edges = set()
         self.spring_beans = {}  # module -> beans Spring's build-time processor reported, per profile
+        self.reviewed_edges, self.reviewed_nodes, self.review_lines = set(), set(), {}   # from --corrections
         self.nodes = {}
         self.edges = {}
         self.entries = []
@@ -2775,7 +2799,7 @@ class Model:
             if n in stack:
                 return False
             node = self.nodes[n]
-            imp = node["kind"] in self.IMPORTANT or any(
+            imp = node["kind"] in self.IMPORTANT or n in self.reviewed_nodes or any(
                 important(k, stack + (n,)) or self.nodes[k]["group"] != node["group"] and self.nodes[k]["kind"] in ("service", "controller", "component")
                 for k in kids.get(n, []))
             memo[n] = imp
@@ -7354,7 +7378,130 @@ def build_prompt(data):
     return "\n".join(out)
 
 
-def analyze(root):
+REVIEW_KINDS = {"db", "http", "queue", "service", "component", "repository", "client", "controller", "function",
+                "handler", "page", "hook", "storage", "cache", "external"}
+
+
+def apply_corrections(model, root, path):
+    """Corrections found by a review (for example an AI assistant using the audit prompt) are added from a
+    separate file, never by editing the report. Each one must give its evidence as file:line, and projmap
+    checks it mechanically: the file must exist in the project and the line (or the 3 lines around it) must
+    mention what is being added. What passes is drawn in its own style ("added by review"), so it is never
+    mixed up with what the compiler confirmed. What fails is listed with the reason, and not drawn."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            c = json.load(fh)
+    except (OSError, ValueError) as e:
+        say(_c("31", f"corrections file not read: {e}"))
+        return {"file": path, "error": str(e)}
+    rep = {"file": os.path.basename(path), "reviewer": str(c.get("reviewer", ""))[:120], "nodes": [], "edges": [],
+           "entries": [], "notes": [], "rejected": []}
+    lines_cache = {}
+
+    def evidence(ev, *words):
+        m = re.match(r"^(.+?):(\d+)$", str(ev or "").strip())
+        if not m:
+            return None, "no evidence: give it as path/to/file:line"
+        f, ln = m.group(1).replace("\\", "/").lstrip("./"), int(m.group(2))
+        full = os.path.normpath(os.path.join(root, f))
+        if not full.startswith(os.path.abspath(root)) or not os.path.isfile(full):
+            return None, f"{f} is not a file in this project"
+        if full not in lines_cache:
+            lines_cache[full] = (read(full) or "").splitlines()
+        src = lines_cache[full]
+        if not 1 <= ln <= len(src):
+            return None, f"{f} has no line {ln}"
+        near = " ".join(src[max(0, ln - 4):ln + 3]).lower()
+        toks = [t for w in words if w for t in re.findall(r"[A-Za-z_][\w-]{2,}", str(w))]
+        if toks and not any(t.lower() in near for t in toks):
+            return None, f"{f}:{ln} does not mention {', '.join(sorted(set(toks))[:3])}"
+        return (f, ln), ""
+
+    def ref(x):
+        """a node id, or a label/symbol that names exactly one box"""
+        if not x:
+            return None
+        if x in model.nodes:
+            return x
+        hits = [i for i, n in model.nodes.items() if x in (n["label"], n.get("symbol"), n["label"].rstrip("()"))]
+        return hits[0] if len(hits) == 1 else None
+
+    for n in c.get("add_nodes") or []:
+        nid, label, kind = str(n.get("id") or ""), str(n.get("label") or ""), str(n.get("kind") or "external")
+        if not nid or not label:
+            rep["rejected"].append({"item": f"node {label or nid}", "why": "a node needs an id and a label"})
+            continue
+        if nid in model.nodes:
+            rep["rejected"].append({"item": f"node {label}", "why": "already in the report"})
+            continue
+        ok, why = evidence(n.get("evidence"), n.get("mention") or label)
+        if not ok:
+            rep["rejected"].append({"item": f"node {label}", "why": why})
+            continue
+        model.node(nid, label, kind if kind in REVIEW_KINDS else "external", file=ok[0], line=ok[1],
+                   group=str(n.get("group") or label), module=n.get("module") or (model.nodes[next(iter(model.nodes))]["module"] if model.nodes else ""),
+                   detail=f"Added by review: {str(n.get('why') or n.get('detail') or '')[:300]}")
+        model.reviewed_nodes.add(nid)
+        rep["nodes"].append({"id": nid, "label": label, "evidence": f"{ok[0]}:{ok[1]}"})
+    for e in c.get("add_edges") or []:
+        a, b = ref(e.get("from")), ref(e.get("to"))
+        item = f"call {e.get('from')} -> {e.get('to')}"
+        if not a or not b:
+            rep["rejected"].append({"item": item, "why": "from/to must be a node id (or a name that matches exactly one box)"})
+            continue
+        if (a, b) in model.edges:
+            rep["rejected"].append({"item": item, "why": "already in the report"})
+            continue
+        tn = model.nodes[b]
+        ok, why = evidence(e.get("evidence"), e.get("mention") or re.sub(r"\(\)$", "", tn["label"]).split(".")[-1])
+        if not ok:
+            rep["rejected"].append({"item": item, "why": why})
+            continue
+        if model.nodes[a].get("file") and ok[0] != model.nodes[a]["file"]:
+            rep["rejected"].append({"item": item, "why": f"the evidence must be in the caller's file ({model.nodes[a]['file']})"})
+            continue
+        model.edge(a, b, str(e.get("label") or ""))
+        model.reviewed_edges.add((a, b))
+        model.review_lines[(a, b)] = ok[1]
+        rep["edges"].append({"from": a, "to": b, "evidence": f"{ok[0]}:{ok[1]}", "why": str(e.get("why") or "")[:200]})
+    for e in c.get("add_entries") or []:
+        h = ref(e.get("handler"))
+        item = f"entry {e.get('method', '')} {e.get('path', '')}"
+        if not h:
+            rep["rejected"].append({"item": item, "why": "handler must be a node id (or a name that matches exactly one box)"})
+            continue
+        if any(x.get("handler") == h and x.get("path") == e.get("path") for x in model.entries):
+            rep["rejected"].append({"item": item, "why": "already in the report"})
+            continue
+        ok, why = evidence(e.get("evidence"), e.get("mention") or e.get("path"))
+        if not ok:
+            rep["rejected"].append({"item": item, "why": why})
+            continue
+        model.entry(type=str(e.get("type") or "ENTRY")[:20], method=str(e.get("method") or "")[:12], path=str(e.get("path") or ""),
+                    handler=h, file=ok[0], line=ok[1], module=model.nodes[h]["module"], symbol=model.nodes[h]["label"],
+                    info={"Added by review": str(e.get("why") or "")[:200]}, reviewed=True)
+        rep["entries"].append({"handler": h, "path": e.get("path"), "evidence": f"{ok[0]}:{ok[1]}"})
+    for nt in c.get("notes") or []:
+        h = ref(nt.get("node"))
+        if not h:
+            rep["rejected"].append({"item": f"note on {nt.get('node')}", "why": "node not found"})
+            continue
+        ok, why = evidence(nt.get("evidence")) if nt.get("evidence") else ((None, None), "")
+        if why:
+            rep["rejected"].append({"item": f"note on {nt.get('node')}", "why": why})
+            continue
+        txt = str(nt.get("text") or "")[:500]
+        model.nodes[h]["detail"] = (model.nodes[h].get("detail") or "") + f". Review note: {txt}"
+        rep["notes"].append({"node": h, "text": txt})
+    say(_c("32" if not rep["rejected"] else "33",
+           f"corrections: {len(rep['edges'])} call(s), {len(rep['nodes'])} box(es), {len(rep['entries'])} entry point(s), "
+           f"{len(rep['notes'])} note(s) added; {len(rep['rejected'])} rejected"))
+    for r in rep["rejected"][:10]:
+        say(f"   rejected {r['item']}: {r['why']}")
+    return rep
+
+
+def analyze(root, corrections=None, max_nodes=90):
     root = os.path.abspath(root)
     model = Model()
     T = 6
@@ -7428,7 +7575,11 @@ def analyze(root):
         say(f"{m['name']}: {len(model.entries) - before} entry point(s)")
 
     phase(4, T, "Trace flows", "Following each entry point through services, repositories and outbound calls.")
-    model.flows()
+    review = apply_corrections(model, root, corrections) if corrections else None
+    model.flows(max_nodes=max_nodes)
+    capped = [e for e in model.entries if len(e["flow"]["nodes"]) >= max_nodes]
+    if capped:
+        say(_c("33", f"{len(capped)} flow(s) reached the {max_nodes}-box limit and were cut; run again with --max-nodes 300 to see all of them"))
     total_nodes = sum(len(e["flow"]["nodes"]) for e in model.entries)
     say(f"{len(model.nodes)} components, {len(model.edges)} calls, {total_nodes} flow steps")
 
@@ -7496,6 +7647,8 @@ def analyze(root):
         "edges": [[a, b, lbl] for (a, b), lbl in model.edges.items()],
         "entries": [{k: v for k, v in e.items()} for e in model.entries],
         "seq": model.sequence(), "spring_beans": model.spring_beans,
+        "review": dict(review or {}, edges_keys=sorted(a + "\t" + b for a, b in model.reviewed_edges)) if review else None,
+        "max_nodes": max_nodes,
         "tf_roles": sorted(TF_ROLES.values()) + [TF_DL_GROUP],
         "exact": {"report": EXACT["report"], "edges": sorted(a + "\t" + b for a, b in model.exact_edges)},
         "overview": model.overview(),
@@ -7591,6 +7744,8 @@ svg.focus g.sqb{opacity:.1}svg.focus g.sqb.on{opacity:1}
 .trust{margin:10px 0;display:grid;gap:4px}.trust>div{padding:6px 10px;border-radius:8px;font-size:13px}.trust .ok,.trustline.ok{background:#ecfdf5;color:#065f46}.trust .warn,.trustline.warn{background:#fffbeb;color:#92400e}.trust .mid,.trustline.mid{background:#eff6ff;color:#1e3a8a}
 .trustline{padding:5px 10px;border-radius:8px;font-size:12.5px;margin:6px 0}
 path.edge.guess{stroke-dasharray:2 4;stroke:#d97706}
+path.edge.rev{stroke-dasharray:7 4;stroke:#7c3aed;stroke-width:1.8}
+g.node.rev rect.box{stroke-dasharray:6 3}
 .gpan{cursor:grab}.gpan.drag{cursor:grabbing;user-select:none}
 .legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin:8px 0}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
@@ -7823,7 +7978,8 @@ function drawGraph(host, nodes, edges, opts) {
     }
     const m = nodes[u] && nodes[v] ? SQ(nodes[u].id, nodes[v].id) : null;
     const guess = nodes[u] && nodes[v] && isGuess(nodes[u].id, nodes[v].id);
-    svg += `<path class="edge${m && m.par ? " par" : ""}${m && m.cond ? " cond" : ""}${guess ? " guess" : ""}" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
+    const rev = nodes[u] && nodes[v] && isReviewed(nodes[u].id, nodes[v].id);
+    svg += `<path class="edge${m && m.par ? " par" : ""}${m && m.cond ? " cond" : ""}${guess ? " guess" : ""}${rev ? " rev" : ""}" data-u="${u}" data-v="${v}" d="${d}" marker-end="url(#arr)"/>`;
     if (m && e.chain !== null && opts.seq !== false) {
       const t = sqMark(m), bw = Math.max(18, t.length * 7 + 8), bx = X[v] - bw - 10, by = Y[v] + H / 2 - 9;
       badges += `<g class="sqb${m.par ? " par" : ""}" data-u="${u}" data-v="${v}"><title>${esc(sqTip(m))}</title><rect x="${bx}" y="${by}" width="${bw}" height="18" rx="9"/><text x="${bx + bw / 2}" y="${by + 13}" text-anchor="middle">${esc(t)}</text></g>`;
@@ -7833,7 +7989,7 @@ function drawGraph(host, nodes, edges, opts) {
   svg += badges;
   nodes.forEach((n, i) => {
     const c = kc(n.kind);
-    svg += `<g class="node${n.id === opts.selected ? " sel" : ""}${opts.marked && opts.marked.has(n.id) ? " mark" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
+    svg += `<g class="node${(D.review && (D.review.nodes || []).some(x => x.id === n.id)) ? " rev" : ""}${n.id === opts.selected ? " sel" : ""}${opts.marked && opts.marked.has(n.id) ? " mark" : ""}" data-i="${i}" transform="translate(${X[i]},${Y[i]})">
       <title>${esc((n.title || n.label) + (n._copy ? " (same box, repeated next to this caller)" : ""))}</title>
       <rect class="box" width="${W[i]}" height="${H}" rx="9" fill="var(--node)" stroke="${c}" stroke-width="1.4"${n._copy ? ' stroke-dasharray="5 3"' : n.optional ? ' stroke-dasharray="1.5 3"' : ""}${n.optional && / 0 of /.test(n.optional) ? ' opacity="0.45"' : ""}/>
       <rect width="6" height="${H}" rx="3" fill="${c}"/>
@@ -7918,7 +8074,9 @@ const CODE_KINDS = new Set(["controller", "service", "repository", "component", 
 // a call between two pieces of code that the compiler (or parser) did not confirm. These are never drawn
 // unless the reader asks for them: every line in a diagram is one the compiler confirmed.
 let SHOW_GUESSES = false;
-const isGuess = (a, b) => { const na = D.nodes[a], nb = D.nodes[b]; return !!(na && nb && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind) && !EXACT_EDGES.has(a + "\t" + b) && a !== "__entry"); };
+const REVIEWED = new Set(((D.review || {}).edges_keys) || []);
+const isReviewed = (a, b) => REVIEWED.has(a + "\t" + b);
+const isGuess = (a, b) => { if (isReviewed(a, b)) return false; const na = D.nodes[a], nb = D.nodes[b]; return !!(na && nb && CODE_KINDS.has(na.kind) && CODE_KINDS.has(nb.kind) && !EXACT_EDGES.has(a + "\t" + b) && a !== "__entry"); };
 function guessReason(mod) {
   const r = (((D.exact || {}).report) || []).find(x => x.module === mod && x.ecosystem !== "Spring beans");
   if (r && !r.exact) return r.detail;
@@ -7934,7 +8092,9 @@ function trustLine(edges, unconfirmed) {
       Why: ${mods.map(m => esc(guessReason(m))).join(" ")}</div>`;
   }
   if (unconfirmed.length) return `<div class="trustline warn">⚠ Showing ${unconfirmed.length} unconfirmed call${unconfirmed.length === 1 ? "" : "s"} as dotted orange lines: they were found by reading the text, not by the compiler, and may be wrong.</div>`;
-  if (!code.length) return "";
+  const rev = edges.filter(([a, b]) => isReviewed(a, b)).length;
+  if (!code.length && !rev) return "";
+  if (rev) return `<div class="trustline mid">✓ ${code.filter(([a, b]) => !isReviewed(a, b)).length} call(s) confirmed by the compiler. <b style="color:#7c3aed">${rev} added by review</b> (purple dashed): projmap checked that the file and line given as evidence mention the call, but the compiler did not confirm ${rev === 1 ? "it" : "them"}.</div>`;
   return `<div class="trustline ok">✓ Every call in this flow was confirmed by the compiler: this is exactly what the code calls.</div>`;
 }
 const sqMark = m => m ? `${m.defer ? "end" : m.step}${m.par ? "‖" : ""}${m.cond ? "?" : ""}${m.loop ? "↻" : ""}` : "";
@@ -8191,7 +8351,12 @@ function renderOverview() {
   const rep = (D.exact || {}).report || [];
   const trust = rep.length ? `<div class="trust">${rep.map(r => `<div class="${r.level === "checked" ? "mid" : r.exact ? "ok" : "warn"}"><b>${esc(r.label || ({exact: "✓ Exact", checked: "◆ Checked (projmap reader)"})[r.level || (r.exact ? "exact" : "")] || "⚠ Patterns only")}</b>${MULTI ? " · " + esc(r.module) : ""} · ${esc(r.ecosystem)}: ${esc(r.detail)}</div>`).join("")}
     <div class="muted small">Exact means the ecosystem's own compiler or parser read the code, the same way the build does, so the calls and routes shown are the ones in the code. Checked means projmap's own reader read every file and passed its self-check, but the official tool could not be used here; the line says why. Patterns only means the compiler could not run, so calls between pieces of code are not drawn in the flows; each flow says which ones it left out and why.</div></div>` : "";
-  el.innerHTML = `<div class="grid">${mods}</div>${trust}${cmds}
+  const RV = D.review;
+  const review = RV ? `<div class="trust"><div class="mid"><b style="color:#7c3aed">Review corrections</b> from <span class="mono">${esc(RV.file || "")}</span>${RV.reviewer ? " (" + esc(RV.reviewer) + ")" : ""}:
+      ${(RV.edges || []).length} call(s), ${(RV.nodes || []).length} box(es), ${(RV.entries || []).length} entry point(s) and ${(RV.notes || []).length} note(s) added, drawn in purple dashed lines. Each one gave a file and line, and projmap checked that the line mentions it; the compiler did not confirm them.
+      ${RV.error ? `<div>Could not read the file: ${esc(RV.error)}</div>` : ""}
+      ${(RV.rejected || []).length ? `<details><summary>${RV.rejected.length} rejected (not drawn)</summary><ul class="small">${RV.rejected.map(r => `<li><span class="mono">${esc(r.item)}</span>: ${esc(r.why)}</li>`).join("")}</ul></details>` : ""}</div></div>` : "";
+  el.innerHTML = `<div class="grid">${mods}</div>${trust}${review}${cmds}
     ${(D.pipelines || []).map(p => `<div class="note">Pipeline <span class="mono">${esc(p.files[0])}</span>: ${p.stages.length} stages (${esc(p.stages.map(x => x.name).join(" › "))}), ${p.jobs.length} jobs in this repo${p.includes.some(i => i.type !== "local") ? ", more from " + esc(p.includes.filter(i => i.type !== "local").map(i => i.value.split("/").pop()).join(", ")) : ""}. <a onclick="show('pipeline')" style="color:var(--accent);cursor:pointer">Open the Pipeline tab</a></div>`).join("")}
     ${envs.length ? `<div class="note">Environments found: <b>${envs.map(esc).join(", ")}</b>. See the Environments tab for URLs, context paths and differences.</div>` : ""}
     <h2>Architecture</h2>
@@ -8616,6 +8781,11 @@ def main():
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--no-exact", action="store_true",
                     help="don't use the installed compilers/parsers (go, java, typescript, terraform); read text patterns only")
+    ap.add_argument("--corrections", metavar="FILE",
+                    help="add calls, boxes, entry points or notes found by a review (JSON, see README). Each needs file:line "
+                         "evidence, which projmap checks; they are drawn as 'added by review', never as compiler-confirmed")
+    ap.add_argument("--max-nodes", type=int, default=90, metavar="N",
+                    help="largest number of boxes in one flow (default 90); flows that reach it say so")
     args = ap.parse_args()
     EXACT["enabled"] = not args.no_exact
     if args.no_color:
@@ -8627,7 +8797,7 @@ def main():
         print(f"Not a folder: {root}")
         sys.exit(2)
     print(_c("1;36", f"projmap {VERSION}  |  {root}"))
-    data = analyze(root)
+    data = analyze(root, os.path.abspath(args.corrections) if args.corrections else None, max(20, args.max_nodes))
     phase(6, 6, "Write the report", "One self-contained HTML page; works offline, nothing is uploaded.")
     safe = re.sub(r"[^\w.-]", "_", data["project"])
     out = args.output or f"projmap-{safe}.html"

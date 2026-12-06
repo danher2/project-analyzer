@@ -47,6 +47,23 @@ Only calls the compiler confirmed count, the same rule as the diagrams. When not
 the panel says so: the code may be unused, or called in a way the compiler cannot see (reflection,
 generated code).
 
+## Corrections from a review (AI or a person)
+
+projmap draws only what the compilers confirmed. If a review finds something real that projmap missed,
+don't edit the HTML: put it in a corrections file and run projmap again with it.
+
+    python projmap.py <repo> --corrections corrections.json
+
+`AUDIT_PROMPT.md` is a ready-made prompt that makes Copilot (or any assistant) check the report against
+the code and write that file. Each correction must give its evidence as `file:line`; projmap checks
+that the file exists and that the line mentions what is added (for a call, the line must be in the
+caller's file). What passes is drawn in **purple dashed lines** and counted separately in each flow's
+banner ("added by review"), so it is never confused with what the compiler confirmed. What fails is
+not drawn; the Overview tab lists it with the reason. Because the corrections live in their own file,
+they are kept every time you regenerate the report.
+
+Very large flows stop at 90 boxes and say so; `--max-nodes 300` shows more.
+
 ## Exact mode: the compiler reads the code
 
 When the ecosystem's own tools are installed, projmap asks them to read the code instead of
