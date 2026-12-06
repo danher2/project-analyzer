@@ -7715,8 +7715,24 @@ input[type=search]{min-width:260px}
 .btn:hover{border-color:var(--accent)}
 .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
 .split{display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:start}.split>div{min-width:0}
-.split.nolist{grid-template-columns:minmax(0,1fr)}.split.nolist>.fl-side{display:none}
-.listbtn{float:right;margin-left:8px}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:none;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--muted);cursor:pointer;padding:0;transition:background .12s,color .12s}
+.icon-btn:hover{background:#eef2f7;color:var(--ink)}.icon-btn svg{width:16px;height:16px}
+.side-head{display:flex;gap:6px;align-items:center;margin-bottom:6px}.side-head input{flex:1;min-width:0}
+.fl-rail{display:none}
+.split.nolist{grid-template-columns:40px minmax(0,1fr)}.split.nolist>.fl-side{display:none}
+.split.nolist>.fl-rail{display:flex;flex-direction:column;align-items:center;gap:12px;padding:6px 0 12px;position:sticky;top:8px;height:calc(100vh - 210px);background:var(--panel);border:1px solid var(--line);border-radius:10px;cursor:pointer}
+.split.nolist>.fl-rail:hover{background:#f8fafc}
+.rail-label{writing-mode:vertical-rl;transform:rotate(180deg);font-size:12px;letter-spacing:.04em;color:var(--muted);user-select:none}
+.menu-wrap{position:relative;display:inline-block}
+.btn-main{background:#1d4ed8;border-color:#1d4ed8;color:#fff;display:inline-flex;align-items:center;gap:6px;font-weight:500}.btn-main:hover{background:#1e40af}.btn-main svg{width:15px;height:15px}
+.menu{display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:300px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,.16);padding:6px;z-index:1200}
+.menu.on{display:block}.menu .sep{height:1px;background:var(--line);margin:6px 4px}
+.menu .mh{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:6px 10px 4px}
+.menu button{display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;background:none;border:0;border-radius:8px;padding:8px 10px;cursor:pointer;font:inherit;color:var(--ink)}
+.menu button:hover,.menu button:focus-visible{background:#eff6ff;outline:none}.menu button svg{width:18px;height:18px;flex:none;margin-top:1px;color:#1d4ed8}
+.menu button b{display:block;font-weight:500;font-size:13px}.menu button span{display:block;font-size:12px;color:var(--muted)}
+.toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.25);opacity:0;transition:opacity .18s,transform .18s;z-index:2000;pointer-events:none}
+.toast.on{opacity:1;transform:translate(-50%,0)}
 .list{max-height:calc(100vh - 210px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .list .grp{padding:8px 10px 4px;font-weight:600;font-size:12px;color:var(--muted);border-top:1px solid var(--line);cursor:pointer}
 .list .grp:hover{color:var(--accent)}
@@ -8180,7 +8196,7 @@ function renderFlow(nodes0, edges0, roots, helperIds, onClick, opts) {
   else if (FLOW_VIEW === "seq") drawSeq($("#fl-diagram"), nodes, edges, roots, helperIds, onClick);
   else drawGraph($("#fl-diagram"), ns, es, Object.assign({onClick}, opts || {}));
   if ($("#fl-trust")) $("#fl-trust").innerHTML = trustLine(es, unconfirmed);
-  window.LAST_VIEW = {nodes: ns, edges: es};
+  window.LAST_VIEW = {nodes: ns, edges: es, roots, opts: Object.assign({}, opts || {}, {marked: null})};
   const note = $("#fl-hidden");
   if (note) note.innerHTML = hidden.size ? `<div class="note small">${hidden.size} small helper function${hidden.size === 1 ? " is" : "s are"} hidden to keep the flow readable: <span class="mono">${esc(names.slice(0, 12).join(", "))}${names.length > 12 ? ", …" : ""}</span>. They are small functions next to their caller, shared utility code (util, common, logging…) or functions called from many places, and none of them leads to a database, API, queue or other service. Use "Show helper functions" to see them.</div>` : "";
   return {nodes: ns, edges: es};
@@ -8194,8 +8210,125 @@ const loc = n => n && n.file ? `${n.file}${n.line ? ":" + n.line : ""}` : "";
 function openDrawer(html) { $("#drawer-body").innerHTML = html; $("#drawer").classList.add("on"); }
 function closeDrawer() { $("#drawer").classList.remove("on"); }
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
-function copy(text, btn) {
-  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1200); } };
+const ICON = {
+  left: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg>',
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg>',
+  share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 8l5-5 5 5"/><path d="M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>',
+  chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px"><path d="M6 9l6 6 6-6"/></svg>',
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>',
+  vector: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/><path d="M7 19c6 0 4-14 10-14"/></svg>',
+  code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/></svg>',
+  text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h13"/></svg>',
+};
+function toast(msg) {
+  let t = $("#toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; t.className = "toast"; document.body.appendChild(t); }
+  t.textContent = msg; t.classList.add("on");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on"), 2200);
+}
+// ---------- export of the current flow ----------
+const fileSafe = s => (s || "flow").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "flow";
+function flowSvg() {
+  // draw the flow exactly as shown (same boxes, helpers and options) off screen, then make it self-contained
+  const v = window.LAST_VIEW;
+  if (!v) return null;
+  const host = document.createElement("div");
+  host.style.cssText = "position:absolute;left:-100000px;top:0;width:4000px;height:3000px;overflow:hidden";
+  document.body.appendChild(host);
+  try {
+    drawGraph(host, v.nodes, v.edges, Object.assign({}, v.opts || {}, {onClick: () => {}}));
+    const svg = host.querySelector("svg");
+    if (!svg) return null;
+    const w = +svg.dataset.w || svg.viewBox.baseVal.width, h = +svg.dataset.h || svg.viewBox.baseVal.height;
+    const clone = svg.cloneNode(true);
+    const props = ["fill", "fill-opacity", "stroke", "stroke-width", "stroke-dasharray", "stroke-opacity", "opacity", "font-family",
+                   "font-size", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display"];
+    const a = [svg, ...svg.querySelectorAll("*")], b = [clone, ...clone.querySelectorAll("*")];
+    a.forEach((el, k) => { const cs = getComputedStyle(el); b[k].setAttribute("style", props.map(p => `${p}:${cs.getPropertyValue(p)}`).join(";")); });
+    clone.setAttribute("width", w); clone.setAttribute("height", h);
+    clone.querySelectorAll("[data-u],[data-id]").forEach(el => { el.removeAttribute("data-u"); el.removeAttribute("data-v"); });
+    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bg.setAttribute("width", "100%"); bg.setAttribute("height", "100%"); bg.setAttribute("fill", "#ffffff");
+    clone.insertBefore(bg, clone.firstChild);
+    return {text: '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone), w, h};
+  } finally { host.remove(); }
+}
+function flowPng() {
+  return new Promise((resolve, reject) => {
+    const sv = flowSvg();
+    if (!sv) return reject(new Error("no diagram"));
+    const scale = Math.max(1, Math.min(2, 16000 / Math.max(sv.w, sv.h)));
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = Math.round(sv.w * scale); c.height = Math.round(sv.h * scale);
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.scale(scale, scale); g.drawImage(img, 0, 0);
+      c.toBlob(bl => bl ? resolve(bl) : reject(new Error("png")), "image/png");
+    };
+    img.onerror = () => reject(new Error("render"));
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(sv.text);
+  });
+}
+function saveBlob(blob, name) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+function flowMarkdown(title, meta) {
+  // the whole flow as an indented outline in call order, with where each step is coded
+  const v = window.LAST_VIEW; if (!v) return "";
+  const byId = new Map(v.nodes.map(n => [n.id, n]));
+  const kids = {};
+  v.edges.forEach(([a, b, l]) => { if (byId.has(a) && byId.has(b)) (kids[a] = kids[a] || []).push([b, l]); });
+  const order = (a, list) => list.slice().sort((x, y) => ((SQ(a, x[0]) || {}).step || 999) - ((SQ(a, y[0]) || {}).step || 999));
+  const where = id => { const n = D.nodes[id] || byId.get(id) || {}; return n.file ? `${n.file}${n.line ? ":" + n.line : ""}` : (byId.get(id) || {}).sub || ""; };
+  const lines = [], seen = new Set();
+  const walk = (id, depth, l, m) => {
+    const n = byId.get(id);
+    const flags = m ? [m.step ? "step " + sqMark(m) : "", m.cond ? "only if a condition is true" : "", m.loop ? "in a loop" : ""].filter(Boolean).join(", ") : "";
+    lines.push(`${"  ".repeat(depth)}- **${n.label}**${l ? ` \`${l}\`` : ""}${flags ? ` _(${flags})_` : ""}${where(id) ? ` — \`${where(id)}\`` : ""}${seen.has(id) ? " _(already shown above)_" : ""}`);
+    if (seen.has(id)) return; seen.add(id);
+    order(id, kids[id] || []).forEach(([b, lb]) => walk(b, depth + 1, lb, SQ(id, b)));
+  };
+  (v.roots || [v.nodes[0] && v.nodes[0].id]).filter(r => byId.has(r)).forEach(r => walk(r, 0, "", null));
+  const trust = ($("#fl-trust") || {}).innerText || "";
+  return [`## ${title}`, "", ...meta.filter(Boolean).map(x => `- ${x}`), trust ? `- ${trust.trim()}` : "", "",
+          "Steps in call order (indentation = who calls whom; ‖ = runs at the same time):", "", ...lines, "",
+          `_Generated by ${D.tool} on ${D.generated}._`].join("\n");
+}
+function exportMenu(btnId, title, meta) {
+  const btn = $("#" + btnId), menu = $("#" + btnId + "-menu");
+  if (!btn || !menu) return;
+  const name = fileSafe(title);
+  menu.innerHTML = `<div class="mh">Diagram</div>
+    <button data-x="copyimg">${ICON.image}<div><b>Copy diagram as image</b><span>Paste straight into Teams, Slack, Word, Confluence or an email</span></div></button>
+    <button data-x="png">${ICON.download}<div><b>Download PNG</b><span>High-resolution picture of the whole flow</span></div></button>
+    <button data-x="svg">${ICON.vector}<div><b>Download SVG</b><span>Sharp at any zoom; opens in browsers, draw.io and Figma</span></div></button>
+    <div class="sep"></div><div class="mh">Text</div>
+    <button data-x="md">${ICON.text}<div><b>Copy as text (Markdown)</b><span>Every step in call order, with the file and line of each</span></div></button>
+    <button data-x="mm">${ICON.code}<div><b>Copy as Mermaid</b><span>Renders as a diagram in GitHub, GitLab, Confluence and Notion</span></div></button>`;
+  const close = () => menu.classList.remove("on");
+  btn.onclick = ev => { ev.stopPropagation(); menu.classList.toggle("on"); if (menu.classList.contains("on")) menu.querySelector("button").focus(); };
+  if (!window._menuClose) { window._menuClose = true; document.addEventListener("click", ev => { if (!ev.target.closest(".menu")) document.querySelectorAll(".menu.on").forEach(m => m.classList.remove("on")); });
+    document.addEventListener("keydown", ev => { if (ev.key === "Escape") document.querySelectorAll(".menu.on").forEach(m => m.classList.remove("on")); }); }
+  menu.querySelectorAll("button").forEach(b => b.onclick = ev => {
+    ev.stopPropagation(); close();
+    const x = b.dataset.x, v = window.LAST_VIEW;
+    if (x === "copyimg") {
+      const p = flowPng();
+      if (navigator.clipboard && window.ClipboardItem && window.isSecureContext) {
+        navigator.clipboard.write([new ClipboardItem({"image/png": p})])
+          .then(() => toast("Diagram copied as an image. Paste it anywhere."),
+                () => p.then(bl => { saveBlob(bl, name + ".png"); toast("This browser blocked copying images, so the PNG was downloaded instead."); }, () => toast("Could not create the image.")));
+      } else p.then(bl => { saveBlob(bl, name + ".png"); toast("This browser cannot copy images, so the PNG was downloaded instead."); }, () => toast("Could not create the image."));
+    } else if (x === "png") flowPng().then(bl => { saveBlob(bl, name + ".png"); toast("Downloaded " + name + ".png"); }, () => toast("Could not create the image."));
+    else if (x === "svg") { const sv = flowSvg(); if (sv) { saveBlob(new Blob([sv.text], {type: "image/svg+xml"}), name + ".svg"); toast("Downloaded " + name + ".svg"); } }
+    else if (x === "md") copy(flowMarkdown(title, meta), null, () => toast("Flow copied as Markdown text."));
+    else if (x === "mm") copy(mermaid(v.nodes, v.edges), null, () => toast("Flow copied as Mermaid. Paste it in a ```mermaid block."));
+  });
+}
+function copy(text, btn, cb) {
+  const done = () => { if (cb) cb(); if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1200); } };
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
   else fallbackCopy(text, done);
 }
@@ -8325,9 +8458,10 @@ function openParts(gid) {
   });
   const nodes = flowNodes([...mem]).concat(flowNodes([...outside]).map(n => Object.assign(n, {_copy: true, sub: "outside this group · " + (n.sub || "")})));
   $("#fl-crumbs").innerHTML = `<a onclick="show('overview')">Overview</a> › <b>${esc(gLabel(g))}</b> <span class="muted">(${mem.size} parts)</span>`;
-  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><b>${esc(g.label)}</b> <span class="muted small"> ${mem.size} parts. Dashed boxes are outside this group: they show what these parts use and what uses them. Click a box to see where it is coded and its settings.</span></div>`;
+  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><span class="menu-wrap" style="float:right;margin-left:10px"><button class="btn btn-main" id="fl-exp" aria-haspopup="menu">${ICON.share} Export ${ICON.chev}</button><div class="menu" id="fl-exp-menu" role="menu"></div></span><b>${esc(g.label)}</b> <span class="muted small"> ${mem.size} parts. Dashed boxes are outside this group: they show what these parts use and what uses them. Click a box to see where it is coded and its settings.</span></div>`;
   const roots = [...mem].filter(id => !edges.some(([a, b]) => b === id && mem.has(a)));
   renderFlow(nodes, edges, roots, [], n => showNode(n.id), {edgeLabels: false});
+  exportMenu("fl-exp", g.label, [`${mem.size} parts (combined view)`]);
 }
 window.openParts = openParts;
 
@@ -8439,17 +8573,18 @@ let FLOW_STATE = {};
 function renderFlowsShell() {
   let hideList = false; try { hideList = localStorage.getItem("projmap.hideList") === "1"; } catch (e) {}
   $("#t-flows").innerHTML = `<div class="split${hideList ? " nolist" : ""}" id="fl-split">
-    <div class="fl-side"><div class="toolbar" style="margin-bottom:6px"><input type="search" id="fl-q" placeholder="Filter…" style="min-width:0;width:100%"></div><div class="list" id="fl-list"></div></div>
-    <div><button class="btn small listbtn" id="fl-listbtn"></button><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div id="fl-trust"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
+    <div class="fl-side"><div class="side-head"><input type="search" id="fl-q" placeholder="Filter endpoints and routes…"><button class="icon-btn" id="fl-collapse" title="Collapse the list (the diagram gets the full width)" aria-label="Collapse the list">${ICON.left}</button></div><div class="list" id="fl-list"></div></div>
+    <div class="fl-rail" id="fl-rail" title="Show the list of endpoints and routes"><button class="icon-btn" aria-label="Show the list">${ICON.right}</button><span class="rail-label">Endpoints and routes</span></div>
+    <div><div class="crumbs" id="fl-crumbs"></div><div id="fl-head"></div><div class="toolbar" id="fl-tools"></div><div id="fl-trust"></div><div class="diagram" id="fl-diagram"><div class="empty">Pick an endpoint or route on the left, or click a box in the Overview.</div></div><div id="fl-hidden"></div><div id="fl-info"></div></div></div>`;
   $("#fl-q").oninput = renderFlowList;
-  const lb = $("#fl-listbtn"), sp = $("#fl-split");
-  const setLbl = () => { lb.textContent = sp.classList.contains("nolist") ? "☰ Show list" : "◀ Hide list"; lb.title = sp.classList.contains("nolist") ? "Show the list of endpoints and routes" : "Hide the list so the diagram uses the whole width"; };
-  setLbl();
-  lb.onclick = () => {
-    sp.classList.toggle("nolist"); setLbl();
-    try { localStorage.setItem("projmap.hideList", sp.classList.contains("nolist") ? "1" : "0"); } catch (e) {}
+  const sp = $("#fl-split");
+  const setList = hide => {
+    sp.classList.toggle("nolist", hide);
+    try { localStorage.setItem("projmap.hideList", hide ? "1" : "0"); } catch (e) {}
     if (window.RERENDER) window.RERENDER();   // redraw so the diagram uses the new width
   };
+  $("#fl-collapse").onclick = () => setList(true);
+  $("#fl-rail").onclick = () => setList(false);
   renderFlowList();
 }
 function renderFlowList() {
@@ -8484,7 +8619,7 @@ function openFlow(i, keepTrail) {
   const info = Object.entries(e.info || {}).map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
   $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <span class="m ${esc(e.method)}">${esc(e.method)}</span><b class="mono" style="font-size:15px">${esc(e.path)}</b><span class="tag">${esc(e.type)}</span><span class="tag">${esc(e.module)}</span>
-      <span style="flex:1"></span><button class="btn" id="fl-mm">Copy as Mermaid</button><button class="btn" id="fl-tx">Copy as text</button></div>
+      <span style="flex:1"></span><span class="menu-wrap"><button class="btn btn-main" id="fl-exp" aria-haspopup="menu">${ICON.share} Export ${ICON.chev}</button><div class="menu" id="fl-exp-menu" role="menu"></div></span></div>
       <div class="kv" style="margin-top:8px"><div>Declared in</div><div class="mono">${esc(e.file)}:${e.line}</div><div>Handler</div><div class="mono">${esc(e.symbol || "")}</div>${info}</div></div>`;
   const synth = !(e.type === "STACK" || e.type === "MODULE");
   const nodes = (synth ? [{id: "__entry", label: entryLabel(e), kind: "entry", sub: `${e.type} · ${base(e.file)}:${e.line}`, title: `${e.file}:${e.line}`}] : []).concat(flowNodes(e.flow.nodes));
@@ -8498,8 +8633,7 @@ function openFlow(i, keepTrail) {
   if (!synth) $("#fl-info").dataset.tf = "1";
   $("#fl-info").innerHTML = (mk && mk.size ? `<div class="note small"><b style="background:#fef9c3;padding:0 4px">Yellow</b> boxes are what you searched for: the part you plan to change.</div>` : "") + legend(nodes.map(n => n.kind)) + (!synth ? `<div class="note small">Purple boxes ending in a folder name (like <span class="mono">modules/app</span>) are module code: click one to open what that module creates. Click any other box to see where it is defined and its settings.</div>` : "") + (e.type === "ROUTE" && !e.flow.nodes.some(n => D.nodes[n].kind === "http") ? `<div class="note small">This page makes no API calls of its own: no fetch/axios call was found in it or in the files it imports. Click a box to see its code.</div>` :
       e.flow.nodes.length <= 1 ? `<div class="note small">Only the handler was found. It may call code the scanner can't follow (reflection, generated clients, dynamic wiring). Click it to open its code.</div>` : "");
-  $("#fl-mm").onclick = ev => { const v = currentFlow(); copy(mermaid(v.nodes, v.edges), ev.target); };
-  $("#fl-tx").onclick = ev => { const v = currentFlow(); copy(entryLabel(e) + "\n" + v.edges.map(([a, b, l]) => `  ${v.nodes.find(n => n.id === a).label} -> ${v.nodes.find(n => n.id === b).label}${l ? " [" + l + "]" : ""}${SQ(a, b) ? " (step " + sqMark(SQ(a, b)) + ")" : ""}`).join("\n"), ev.target); };
+  exportMenu("fl-exp", entryLabel(e), [`Type: ${e.type}${e.module ? " · module " + e.module : ""}`, `Declared in: \`${e.file}:${e.line}\``, e.symbol ? `Handler: \`${e.symbol}\`` : ""].concat(Object.entries(e.info || {}).map(([k, v]) => `${k}: ${v}`)));
   window.currentFlow = () => window.LAST_VIEW || {nodes, edges};
 }
 window.openFlow = openFlow;
@@ -8520,7 +8654,7 @@ function openGroup(gid) {
   const own = D.entries.filter(e => handlerGroup(e) === gid).map(e => e.i);
   const list = own.length ? own : entriesOfGroup(gid);
   $("#fl-crumbs").innerHTML = `<a onclick="show('overview')">Overview</a> › <b>${esc(gLabel(g))}</b> <span class="muted">(combined flow of ${list.length} entry point${list.length === 1 ? "" : "s"})</span>`;
-  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><b>${esc(g.label)}</b> <span class="tag">${esc((KIND[g.kind] || KIND.component).t)}</span>
+  $("#fl-head").innerHTML = `<div class="card" style="margin-bottom:10px"><span class="menu-wrap" style="float:right;margin-left:10px"><button class="btn btn-main" id="fl-exp" aria-haspopup="menu">${ICON.share} Export ${ICON.chev}</button><div class="menu" id="fl-exp-menu" role="menu"></div></span><b>${esc(g.label)}</b> <span class="tag">${esc((KIND[g.kind] || KIND.component).t)}</span>
     <span class="muted small"> Purple boxes are entry points: click one to open its own flow. Click any other box to see where it is coded.</span>
     <div style="margin-top:6px"><button class="btn" onclick="showGroup('${esc(gid)}')">Where is ${esc(g.label)} coded?</button></div></div>`;
   const ids = new Set(), edges = [];
@@ -8542,6 +8676,7 @@ function openGroup(gid) {
   const shown = renderFlow(all, edges, roots, helpers,
     n => n.id.startsWith("__e") ? openFlow(+n.id.slice(3)) : (ENTRY_OF_HANDLER[n.id] !== undefined ? openFlow(ENTRY_OF_HANDLER[n.id]) : showNode(n.id)),
     {edgeLabels: list.length < 6, selected: null});
+  exportMenu("fl-exp", g.label, [`Combined flow of ${(KIND[g.kind] || KIND.component).t}`]);
   window.currentFlow = () => shown;
   // highlight members of this group
   $("#fl-diagram").querySelectorAll("g.node").forEach(gn => { const n = shown.nodes[+gn.dataset.i]; if (n && g.members.includes(n.id)) gn.classList.add("sel"); });
